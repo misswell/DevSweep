@@ -480,6 +480,7 @@ final class AppServices {
     let updater: DevSweepSoftwareUpdater
     let presentation: AppPresentationController
     let scheduler: AutoCleanupScheduler
+    let launchAtLogin: LaunchAtLoginController
 
     private init() {
         let store = DevSweepStore()
@@ -487,6 +488,7 @@ final class AppServices {
         updater = DevSweepSoftwareUpdater()
         presentation = AppPresentationController()
         scheduler = AutoCleanupScheduler(store: store)
+        launchAtLogin = LaunchAtLoginController()
     }
 }
 

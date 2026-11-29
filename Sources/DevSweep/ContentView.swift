@@ -133,7 +133,6 @@ private struct LargeThresholdOption: Identifiable {
 struct ContentView: View {
     @EnvironmentObject private var store: DevSweepStore
     @EnvironmentObject private var updater: DevSweepSoftwareUpdater
-    @Environment(\.openWindow) private var openWindow
     @State private var destination: SidebarDestination = .all
     @StateObject private var backgroundProcesses = BackgroundProcessStore()
     @StateObject private var storageDiscovery = StorageDiscoveryStore()
@@ -378,10 +377,6 @@ struct ContentView: View {
             if case .idle = updater.state {
                 await updater.checkForUpdates()
             }
-        }
-        .onAppear {
-            // 窗口关闭后 SwiftUI 场景仍在；菜单栏通过这里重新打开主窗口。
-            AppWindowRouter.shared.openMainWindow = { openWindow(id: "main") }
         }
         .onChange(of: store.lastError) { value in
             guard let value else {
@@ -2454,6 +2449,7 @@ struct SettingsView: View {
     @EnvironmentObject private var updater: DevSweepSoftwareUpdater
     @EnvironmentObject private var scheduler: AutoCleanupScheduler
     @EnvironmentObject private var presentation: AppPresentationController
+    @EnvironmentObject private var launchAtLogin: LaunchAtLoginController
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -2472,6 +2468,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     displayCard
+                    launchAtLoginCard
                     autoCleanupCard
                     SoftwareUpdateView(updater: updater)
                 }
@@ -2500,6 +2497,50 @@ struct SettingsView: View {
             Text("隐藏 Dock 图标后，DevSweep 会继续在菜单栏运行，可从菜单栏图标打开窗口、立即扫描、清理常用项或退出。为避免找不到应用，隐藏 Dock 图标时菜单栏图标必须保留。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .background(.quaternary.opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var launchAtLoginCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("启动")
+                .font(.headline)
+            Toggle("开机启动", isOn: Binding(
+                get: { launchAtLogin.isEnabled },
+                set: { launchAtLogin.setEnabled($0) }
+            ))
+            .toggleStyle(.switch)
+            Text("开启后，DevSweep 会在登录 macOS 时静默启动并驻留菜单栏，不自动打开主窗口；手动启动仍会正常显示窗口。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if launchAtLogin.requiresApproval {
+                HStack(spacing: 8) {
+                    Label("还需要在系统设置的「登录项」中允许 DevSweep。", systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("打开登录项设置") {
+                        launchAtLogin.openSystemSettings()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+            }
+
+            if launchAtLogin.loginItemNotFound {
+                Label("系统没有找到 DevSweep 的登录项。请先把应用移到「应用程序」文件夹，再重新开启。", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if let error = launchAtLogin.errorMessage {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
         }
         .padding(14)
         .background(.quaternary.opacity(0.35))

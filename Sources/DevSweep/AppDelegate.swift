@@ -2,17 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// 主窗口由 SwiftUI `Window` 场景持有；关闭后场景仍在，但视图已不可直接访问。
-/// 菜单栏通过这个桥接对象调用 `openWindow(id:)` 重新打开窗口。
-@MainActor
-final class AppWindowRouter {
-    static let shared = AppWindowRouter()
-
-    var openMainWindow: (() -> Void)?
-
-    private init() {}
-}
-
 /// 设置窗口由 AppKit 直接托管，不依赖 SwiftUI `Settings` 场景的私有 action。
 /// 之前菜单栏发送 `showSettingsWindow:` 在无 Dock / 只有菜单栏入口时会“成功”
 /// 却没有任何窗口出现，这里改成真正的 NSWindow，确保菜单栏、Cmd+, 都能打开。
@@ -36,6 +25,7 @@ final class SettingsWindowController: NSObject {
             .environmentObject(services.updater)
             .environmentObject(services.scheduler)
             .environmentObject(services.presentation)
+            .environmentObject(services.launchAtLogin)
         let window = NSWindow(contentViewController: NSHostingController(rootView: root))
         window.title = "设置"
         window.styleMask = [.titled, .closable, .miniaturizable]
@@ -57,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var cancellables = Set<AnyCancellable>()
     private let menu = NSMenu()
+    private var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
@@ -70,6 +61,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             .store(in: &cancellables)
         services.scheduler.start()
+
+        // 登录启动时只驻留菜单栏，不创建主窗口；手动启动仍正常显示窗口。
+        if !LoginItemLaunchDetector.isLoginItemLaunch(
+            event: NSAppleEventManager.shared().currentAppleEvent
+        ) {
+            showMainWindow()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -77,12 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        let hasMainWindow = NSApp.windows.contains { $0.title == "DevSweep" && $0.isVisible }
-        if !hasMainWindow {
-            openMainWindow()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        showMainWindow()
         return true
     }
 
@@ -178,15 +171,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 动作
 
     @objc private func openMainWindow() {
+        showMainWindow()
+    }
+
+    private func showMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first(where: { $0.title == "DevSweep" && $0.canBecomeMain }) {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            AppWindowRouter.shared.openMainWindow?()
+        let window = mainWindow ?? makeMainWindow()
+        mainWindow = window
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
         }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeMainWindow() -> NSWindow {
+        let services = AppServices.shared
+        let root = ContentView()
+            .environmentObject(services.store)
+            .environmentObject(services.updater)
+            .environmentObject(services.scheduler)
+            .environmentObject(services.presentation)
+            .environmentObject(services.launchAtLogin)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: root))
+        window.title = "DevSweep"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 1_040, height: 700))
+        window.center()
+        window.setFrameAutosaveName("DevSweepMainWindow")
+        return window
     }
 
     @objc private func scanNow() {
