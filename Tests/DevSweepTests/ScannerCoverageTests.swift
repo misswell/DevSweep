@@ -1317,6 +1317,127 @@ final class ScannerCoverageTests: XCTestCase {
         }
     }
 
+    func testScopedProfilesFindCacheLeavesAndKeepAccountData() throws {
+        let home = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: home) }
+        let recognized = [
+            "Library/Application Support/TDAppDesktop/users/123/Cache",
+            "Library/Application Support/微信开发者工具/Partitions/simulator_0/Code Cache",
+            "Library/Application Support/微信开发者工具/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/WeappCache/WeappCompileCache",
+            "Library/Application Support/aDrive/Partitions/adrive/Cache",
+            "Library/Application Support/WXWorkLocal/Partitions/webview/GPUCache",
+            "Library/Application Support/Citro Labs/ego lite/Profile 12/Cache",
+            "Library/Caches/Citro Labs/ego lite/Profile 12/Code Cache",
+            "Library/Caches/Codex/Default/Code Cache",
+            "Library/Caches/com.tencent.workbuddy.mac.BundleMigration/downloads",
+            "Library/Caches/com.tencent.workbuddy.mac.BundleMigration/extracted",
+            "Library/Application Support/Adobe/ExtensibilityLibrary/Log",
+            ".local/share/mimocode/log"
+        ]
+        let excluded = [
+            "Library/Application Support/TDAppDesktop/users/123/Service Worker/CacheStorage",
+            "Library/Application Support/TDAppDesktop/users/123/IndexedDB",
+            "Library/Application Support/TDAppDesktop/users/other/Cache",
+            "Library/Application Support/aDrive/Partitions/adrive/Local Storage",
+            "Library/Application Support/UnknownApp/Partitions/default/Cache",
+            "Library/Application Support/微信开发者工具/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/WeappCache/WeappApiMock",
+            "Library/Caches/com.tencent.workbuddy.mac.BundleMigration/backups"
+        ]
+        for relative in recognized + excluded {
+            try createAllocatedCache(at: home.appendingPathComponent(relative))
+        }
+        let linkedLeaf = home.appendingPathComponent("Library/Application Support/TDAppDesktop/users/123/GPUCache")
+        try fileManager.createSymbolicLink(at: linkedLeaf, withDestinationURL: home.appendingPathComponent(excluded[0]))
+
+        let disk = home.appendingPathComponent(".colima/_lima/_disks/colima-work/datadisk")
+        let package = home.appendingPathComponent("Library/Application Support/Adobe/com.adobe.ARMDC.ARM/AcrobatSCADCUpd12345.pkg")
+        let unrelatedPackage = package.deletingLastPathComponent().appendingPathComponent("my-document.pkg")
+        for path in [disk, package, unrelatedPackage] {
+            try fileManager.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 42, count: 2 * 1024 * 1024).write(to: path)
+        }
+
+        let report = CacheScanner.scan(
+            projectRoots: [], deepScan: false, home: home, includeSystemCaches: false,
+            simulatorRuntimeLister: EmptySimulatorRuntimeListing(), progress: { _ in }, environment: [:]
+        )
+        let items = Dictionary(uniqueKeysWithValues: report.items.map { ($0.path.path, $0) })
+        let known = Set(CacheScanner.knownCacheLocations(home: home).map { $0.url.standardizedFileURL.path })
+        for relative in recognized {
+            let path = home.appendingPathComponent(relative).standardizedFileURL.path
+            XCTAssertEqual(items[path]?.risk, .review, relative)
+            XCTAssertEqual(items[path]?.isSelected, false, relative)
+            XCTAssertTrue(known.contains(path), relative)
+        }
+        for path in excluded.map({ home.appendingPathComponent($0) }) + [unrelatedPackage, linkedLeaf] {
+            let standardized = path.standardizedFileURL.path
+            XCTAssertNil(items[standardized], standardized)
+            XCTAssertFalse(known.contains(standardized), standardized)
+        }
+        XCTAssertEqual(items[package.path]?.risk, .review)
+        XCTAssertEqual(items[disk.path]?.risk, .manual)
+        XCTAssertEqual(items[disk.path]?.isSelected, false)
+        XCTAssertTrue(known.contains(disk.standardizedFileURL.path))
+    }
+
+    func testVideoFrameOutputRequiresBuildEvidenceAndContainsOnlyFrames() throws {
+        let project = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: project) }
+        let frames = project.appendingPathComponent("frames")
+        try fileManager.createDirectory(at: frames, withIntermediateDirectories: true)
+        let png = frames.appendingPathComponent("f00001.png")
+        try Data(repeating: 42, count: 2 * 1024 * 1024).write(to: png)
+        XCTAssertNil(CacheScanner.generatedRule(for: frames))
+
+        try "frames/\n".write(to: project.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "ffmpeg -i frames/f%05d.png output.mp4\n".write(
+            to: project.appendingPathComponent("build.sh"), atomically: true, encoding: .utf8
+        )
+        try Data().write(to: project.appendingPathComponent("render.js"))
+        let report = CacheScanner.scan(
+            projectRoots: [project], deepScan: false, home: project, includeSystemCaches: false,
+            simulatorRuntimeLister: EmptySimulatorRuntimeListing(), progress: { _ in }, environment: [:]
+        )
+        let item = report.items.first { $0.path.path == frames.path }
+        XCTAssertEqual(item?.category, "项目生成物")
+        XCTAssertEqual(item?.risk, .review)
+        XCTAssertEqual(item?.isSelected, false)
+        try Data().write(to: frames.appendingPathComponent("source-drawing.png"))
+        XCTAssertNil(CacheScanner.generatedRule(for: frames))
+    }
+
+    func testTemporaryDeveloperWorkspacesAreReportedReadOnlyWithEvidence() throws {
+        let root = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: root) }
+        let benchmark = root.appendingPathComponent("benchmark.a1B2c3")
+        let releaseEvidence = root.appendingPathComponent("release.a1B2c3")
+        let unrelated = root.appendingPathComponent("private.a1B2c3")
+        let publicBenchmark = root.appendingPathComponent("public.a1B2c3")
+        for workspace in [benchmark, releaseEvidence, unrelated, publicBenchmark] {
+            try fileManager.createDirectory(
+                at: workspace, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: workspace == publicBenchmark ? 0o755 : 0o700]
+            )
+        }
+        for workspace in [benchmark, publicBenchmark] {
+            try createAllocatedCache(at: workspace.appendingPathComponent("bench-100k"))
+            try Data().write(to: workspace.appendingPathComponent("regression.log"))
+        }
+        try createAllocatedCache(at: unrelated.appendingPathComponent("Documents"))
+        try createAllocatedCache(at: releaseEvidence.appendingPathComponent("evidence"))
+        try fileManager.createDirectory(
+            at: releaseEvidence.appendingPathComponent("source/.git"), withIntermediateDirectories: true
+        )
+        try fileManager.createSymbolicLink(
+            at: root.appendingPathComponent("linked.a1B2c3"), withDestinationURL: benchmark
+        )
+
+        var collector = ScanCollector()
+        let items = CacheScanner.temporaryWorkspaceItems(at: root, collector: &collector, progress: { _ in })
+        XCTAssertEqual(Set(items.map { $0.path.path }), Set([benchmark.path, releaseEvidence.path]))
+        XCTAssertTrue(items.allSatisfy { $0.risk == .manual && !$0.isSelected })
+    }
+
     /// 参考 PureMac / dusty 补齐的规则：浏览器缓存、通信类 App 缓存、Unity / Go 模块缓存、
     /// 邮件附件。每一条都必须被扫描器真正发现，并且风险等级按预期（缓存 .safe、
     /// 离线内容/附件 .review），否则这些目录会继续被静默漏扫。

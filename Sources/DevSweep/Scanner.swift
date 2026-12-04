@@ -230,6 +230,13 @@ struct CacheScanner {
             )
         }
 
+        if deepScan, includeSystemCaches,
+           home.standardizedFileURL == fileManager.homeDirectoryForCurrentUser.standardizedFileURL {
+            items += temporaryWorkspaceItems(
+                at: URL(fileURLWithPath: "/private/tmp"), collector: &collector, progress: progress
+            )
+        }
+
         // Scanner 只负责「机器上发现了什么」；白名单等用户规则由 DevSweepStore
         // 在 rebuildItems() 中统一套用，这样加入/移出白名单都不需要重新扫描。
         // 严格弱序：先比标准化路径，路径相同再让官方清理命令优先。
@@ -249,7 +256,10 @@ struct CacheScanner {
         // 体积未知的特殊操作项（Time Machine 快照不报告单个体积）不能因为
         // size == 0 就被丢掉：它连 UI 都进不去，功能等于不存在。
         let uniqueItems = nonOverlappingItems(candidates)
-        .filter { $0.size >= minimumItemSize || $0.kind.isSizeAgnostic || $0.dependencyRepository != nil }
+        .filter {
+            $0.size >= minimumItemSize || $0.kind.isSizeAgnostic || $0.dependencyRepository != nil
+                || ($0.risk == .manual && $0.sizeWarning != nil)
+        }
         .sorted {
             if $0.size == $1.size { return $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             return $0.size > $1.size
@@ -590,6 +600,13 @@ struct CacheScanner {
         CacheRule(category: "应用缓存", name: "邮件附件（旧路径）", relativePath: "Library/Mail Downloads", risk: .review, note: "已下载的邮件附件；确认不再需要离线附件后清理"),
         CacheRule(category: "应用缓存", name: "邮件附件", relativePath: "Library/Containers/com.apple.mail/Data/Library/Mail Downloads", risk: .review, note: "已下载的邮件附件；确认不再需要离线附件后清理"),
 
+        CacheRule(category: "应用缓存", name: "WorkBuddy 更新下载", relativePath: "Library/Caches/com.tencent.workbuddy.mac.BundleMigration/downloads", risk: .review, note: "更新器下载的安装包；请退出 WorkBuddy 并等待更新结束后清理"),
+        CacheRule(category: "应用缓存", name: "WorkBuddy 解包后的更新", relativePath: "Library/Caches/com.tencent.workbuddy.mac.BundleMigration/extracted", risk: .review, note: "更新器解包的安装文件；请退出 WorkBuddy 并等待更新结束后清理"),
+        CacheRule(category: "应用缓存", name: "ego lite 扩展下载缓存", relativePath: "Library/Application Support/Citro Labs/EgoUpdater/crx_cache", risk: .review, note: "扩展下载包可重新下载；请退出 ego lite 并等待更新结束后清理"),
+        CacheRule(category: "项目日志", name: "Adobe 扩展运行日志", relativePath: "Library/Application Support/Adobe/ExtensibilityLibrary/Log", risk: .review, note: "Adobe 扩展的历史日志；请退出 Adobe 应用并确认无需排查历史问题后清理"),
+        CacheRule(category: "AI Agent", name: "MimoCode 历史日志", relativePath: ".local/share/mimocode/log", risk: .review, note: "请退出 MimoCode 并确认无需排查历史问题后清理"),
+        CacheRule(category: "AI Agent", name: "Codex 插件运行时（只读）", relativePath: ".cache/codex-runtimes", risk: .manual, note: "正在使用的插件可能依赖这些 Node、Python 与本地组件；请通过 Codex 管理运行时"),
+
     ]
 
     static func knownCacheLocations(
@@ -601,7 +618,7 @@ struct CacheScanner {
             KnownCacheLocation(url: $0.root, category: $0.category, name: $0.name,
                                risk: .manual, note: "从缓存扫描结果选择「按包清理」")
         }
-        return dependencyLocations + fixedRuleTemplates.map {
+        let fixedLocations = fixedRuleTemplates.map {
             KnownCacheLocation(
                 url: home.appendingPathComponent($0.relativePath),
                 category: $0.category,
@@ -610,6 +627,9 @@ struct CacheScanner {
                 note: $0.note
             )
         }
+        var collector = ScanCollector()
+        return dependencyLocations + fixedLocations
+            + scopedStorageLocations(home: home, collector: &collector, progress: { _ in })
     }
 
     /// 需要「清空内容、保留目录」的根目录。
@@ -662,6 +682,7 @@ struct CacheScanner {
         var items: [CacheItem] = []
         for rule in rules {
             let path = home.appendingPathComponent(rule.relativePath)
+            guard DependencyFile.hasUnredirectedPath(path) else { continue }
             if let item = makeItem(
                 category: rule.category,
                 name: rule.name,
@@ -725,6 +746,67 @@ struct CacheScanner {
                 progress: progress,
                 isSelected: false
             )
+        }
+    }
+
+    static func temporaryWorkspaceItems(
+        at root: URL,
+        collector: inout ScanCollector,
+        progress: @escaping (ScanProgress) -> Void
+    ) -> [CacheItem] {
+        let phase = "统计开发临时工作区"
+        progress(ScanProgress(phase: phase, currentPath: root.devSweepDisplayPath,
+                              checkedPaths: collector.checkedPaths, skippedPaths: collector.skippedPaths,
+                              permissionFailures: collector.permissionFailures))
+        let workspaces = childDirectories(at: root, collector: &collector, progress: progress)
+            .filter(isTemporaryDeveloperWorkspace)
+        // A benchmark workspace can contain millions of files. Share one bounded
+        // measurement across the batch and keep the read-only rows if it times out.
+        let measurements = StorageMeasurementService.measure(workspaces, timeout: 120)
+        return workspaces.compactMap { workspace in
+            guard let measured = measurements[workspace.standardizedFileURL.path] else { return nil }
+            if let warning = measured.warning {
+                collector.skipped(workspace, reason: warning, kind: .unavailable)
+            }
+            return makeItem(
+                category: "测试产物", name: "开发临时工作区 · \(workspace.lastPathComponent)",
+                path: workspace, risk: .manual,
+                note: "可能包含测试夹具、临时源码和验收证据；确认任务已结束、所需资料已保存后再手动处理",
+                collector: &collector, progress: progress, measurement: measured, includeUnmeasured: true
+            )
+        }
+    }
+
+    private static func isTemporaryDeveloperWorkspace(_ workspace: URL) -> Bool {
+        guard !workspace.lastPathComponent.hasPrefix("."),
+              workspace.lastPathComponent.range(of: #"\.[0-9a-zA-Z]{6}$"#, options: .regularExpression) != nil,
+              DependencyFile.hasUnredirectedPath(workspace),
+              let attributes = try? fileManager.attributesOfItem(atPath: workspace.path),
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue,
+              permissions & 0o077 == 0,
+              let entries = try? fileManager.contentsOfDirectory(
+                  at: workspace, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+              )
+        else { return false }
+
+        let sourceControl = workspace.appendingPathComponent("source/.git")
+        if DependencyFile.isDirectory(workspace.appendingPathComponent("evidence")),
+           DependencyFile.hasUnredirectedPath(sourceControl),
+           DependencyFile.isDirectory(sourceControl) || DependencyFile.isRegular(sourceControl) {
+            return true
+        }
+        let hasTestOutput = entries.contains { entry in
+            let name = entry.lastPathComponent.lowercased()
+            return (name == "source" || name.hasPrefix("bench-") || name.hasPrefix("perf-")
+                    || name.hasSuffix("deriveddata") || name == "swiftpm-build")
+                && DependencyFile.isDirectory(entry)
+        }
+        return hasTestOutput && entries.contains { entry in
+            let name = entry.lastPathComponent.lowercased()
+            return name.hasSuffix(".log")
+                && ["test", "bench", "perf", "build", "regression"].contains(where: { name.contains($0) })
+                && DependencyFile.isRegular(entry)
         }
     }
 
@@ -901,6 +983,13 @@ struct CacheScanner {
             collector: &collector,
             progress: progress
         )
+        let scopedLocations = scopedStorageLocations(home: home, collector: &collector, progress: progress)
+        items += scopedLocations.compactMap { location in
+            makeItem(
+                category: location.category, name: location.name, path: location.url,
+                risk: location.risk, note: location.note, collector: &collector, progress: progress
+            )
+        }
 
         let documents = home.appendingPathComponent("Documents")
         for browserRoot in childDirectories(at: documents, collector: &collector, progress: progress)
@@ -975,6 +1064,75 @@ struct CacheScanner {
         "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache",
         "DawnWebGPUCache", "ShaderCache"
     ]
+
+    private static func scopedStorageLocations(
+        home: URL,
+        collector: inout ScanCollector,
+        progress: @escaping (ScanProgress) -> Void
+    ) -> [KnownCacheLocation] {
+        let support = home.appendingPathComponent("Library/Application Support")
+        let caches = home.appendingPathComponent("Library/Caches")
+        var locations: [KnownCacheLocation] = []
+
+        func directories(_ root: URL) -> [URL] {
+            guard DependencyFile.hasUnredirectedPath(root) else { return [] }
+            return childDirectories(at: root, collector: &collector, progress: progress)
+        }
+
+        func addCaches(_ names: Set<String>, in profile: URL, app: String, note: String) {
+            for name in names {
+                let url = profile.appendingPathComponent(name)
+                guard DependencyFile.isDirectory(url), DependencyFile.hasUnredirectedPath(url) else { continue }
+                locations.append(KnownCacheLocation(
+                    url: url, category: "应用缓存", name: "\(app) · \(profile.lastPathComponent) · \(name)",
+                    risk: .review, note: note
+                ))
+            }
+        }
+
+        // Only these observed profile layouts are inspected. Chromium storage for
+        // authentication, extensions and offline documents sits next to the cache leaves.
+        let chromiumProfiles: [(root: URL, app: String, profilePattern: String)] = [
+            (support.appendingPathComponent("TDAppDesktop/users"), "腾讯文档", #"^(?:[0-9]+|guest|login)$"#),
+            (support.appendingPathComponent("微信开发者工具/Partitions"), "微信开发者工具", #"^(?:appservice|simulator)_[0-9]+$"#),
+            (support.appendingPathComponent("aDrive/Partitions"), "阿里云盘", #"^adrive$"#),
+            (support.appendingPathComponent("WXWorkLocal/Partitions"), "企业微信", #"^webview$"#),
+            (support.appendingPathComponent("Citro Labs/ego lite"), "ego lite", #"^(?:Default|Profile [0-9]+)$"#),
+            (caches.appendingPathComponent("Citro Labs/ego lite"), "ego lite", #"^(?:Default|Profile [0-9]+)$"#),
+            (caches.appendingPathComponent("Codex"), "Codex", #"^(?:Default|Profile [0-9]+)$"#)
+        ]
+        for layout in chromiumProfiles {
+            for profile in directories(layout.root)
+                where profile.lastPathComponent.range(of: layout.profilePattern, options: .regularExpression) != nil {
+                addCaches(electronCacheDirectoryNames, in: profile, app: layout.app,
+                          note: "仅为渲染与脚本缓存；退出应用后清理，应用会按需重建")
+            }
+        }
+
+        for profile in directories(support.appendingPathComponent("微信开发者工具"))
+            where profile.lastPathComponent.range(of: #"^[0-9a-fA-F]{32}$"#, options: .regularExpression) != nil {
+            addCaches(["WeappApplication", "WeappCompileCache", "requireCache"],
+                      in: profile.appendingPathComponent("WeappCache"), app: "微信开发者工具",
+                      note: "预览或编译生成的缓存；退出开发者工具后清理，下次预览可能需要重新编译")
+        }
+
+        let lima = home.appendingPathComponent(".colima/_lima")
+        let diskLayouts = [(lima, ["disk", "diffdisk"]), (lima.appendingPathComponent("_disks"), ["datadisk"])]
+        for (root, names) in diskLayouts {
+            for instance in directories(root)
+                where instance.lastPathComponent == "colima" || instance.lastPathComponent.hasPrefix("colima-") {
+                for name in names {
+                    let disk = instance.appendingPathComponent(name)
+                    guard DependencyFile.isRegular(disk), DependencyFile.hasUnredirectedPath(disk) else { continue }
+                    locations.append(KnownCacheLocation(
+                        url: disk, category: "Docker", name: "Colima · \(instance.lastPathComponent) · \(name)",
+                        risk: .manual, note: "虚拟机磁盘可能包含容器、镜像与数据卷；请通过 Colima 或其中的容器引擎检查可回收空间"
+                    ))
+                }
+            }
+        }
+        return locations
+    }
 
     /// 明确不扫描的宿主目录：系统/容器/托管型，缓存不是可自由删除的应用缓存，
     /// 或是 DevSweep 自身与 Agent 状态。
@@ -1262,7 +1420,10 @@ struct CacheScanner {
         let isKnownGenericResidue = lowercasedName == "update.zip"
             || lowercasedName.hasSuffix(".mar")
             || (lowercasedName.hasPrefix("tencentdocs") && lowercasedName.hasSuffix(".zip"))
-        guard isKnownGenericResidue || hasContext else { return nil }
+        let isAcrobatUpdate = lowercasedName.hasPrefix("acrobatscadcupd")
+            && lowercasedName.hasSuffix(".pkg")
+            && url.deletingLastPathComponent().pathComponents.suffix(2) == ["Adobe", "com.adobe.ARMDC.ARM"]
+        guard isKnownGenericResidue || hasContext || isAcrobatUpdate else { return nil }
         return "软件更新安装包"
     }
 
@@ -2259,6 +2420,12 @@ struct CacheScanner {
         if let rule = xcodeDerivedDataRule(for: url) {
             return rule
         }
+        if name == "frames", isGeneratedVideoFrameDirectory(url) {
+            return GeneratedRule(
+                category: "项目生成物", risk: .review,
+                note: "渲染脚本生成的 PNG 中间帧；确认渲染与合成均已完成后清理，重新渲染可恢复"
+            )
+        }
         if name == "logs" || name == "log" {
             let projectDirectories = [parent, parent.deletingLastPathComponent()]
             guard projectDirectories.contains(where: hasProjectMarker) else { return nil }
@@ -2318,6 +2485,27 @@ struct CacheScanner {
             return GeneratedRule(category: "其他开发缓存", risk: .safe, note: "目录包含有效 CACHEDIR.TAG，软件声明其内容可作为缓存重建；仍受删除安全校验和白名单控制")
         }
         return nil
+    }
+
+    private static func isGeneratedVideoFrameDirectory(_ directory: URL) -> Bool {
+        let parent = directory.deletingLastPathComponent()
+        guard let ignore = DependencyFile.readSmallFile(parent.appendingPathComponent(".gitignore"), limit: 16_384),
+              String(decoding: ignore, as: UTF8.self).split(whereSeparator: \.isNewline)
+                .contains(where: { $0 == "frames/" || $0 == "/frames/" }),
+              let build = DependencyFile.readSmallFile(parent.appendingPathComponent("build.sh"), limit: 32_768),
+              String(decoding: build, as: UTF8.self).split(whereSeparator: \.isNewline).contains(where: {
+                  $0.trimmingCharacters(in: .whitespaces).hasPrefix("ffmpeg ") && $0.contains("-i frames/f%05d.png")
+              }),
+              DependencyFile.isRegular(parent.appendingPathComponent("render.js")),
+              let entries = try? fileManager.contentsOfDirectory(
+                  at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+              ),
+              !entries.isEmpty,
+              let frameName = try? Regex(#"^f[0-9]{5}\.png$"#)
+        else { return false }
+        return entries.allSatisfy { entry in
+            entry.lastPathComponent.wholeMatch(of: frameName) != nil && DependencyFile.isRegular(entry)
+        }
     }
 
     /// 项目内模型缓存常见于 `tools/models/cache`、`models/`、`checkpoints/` 等
@@ -2688,7 +2876,8 @@ struct CacheScanner {
         toolAction: ToolCleanupAction? = nil,
         statusTitle: String? = nil,
         measurement: StorageMeasurement? = nil,
-        dependencyRepository: DependencyRepository? = nil
+        dependencyRepository: DependencyRepository? = nil,
+        includeUnmeasured: Bool = false
     ) -> CacheItem? {
         let standardized = path.standardizedFileURL
         guard fileManager.fileExists(atPath: standardized.path) else { return nil }
@@ -2714,7 +2903,9 @@ struct CacheScanner {
 
         // cargo target 拆分时会用一次 du 批量测量所有子目录，避免硬链接被重复计算。
         let measured = measurement ?? StorageMeasurementService.measure(standardized)
-        guard measured.allocatedBytes >= minimumItemSize || dependencyRepository != nil else { return nil }
+        guard measured.allocatedBytes >= minimumItemSize || dependencyRepository != nil
+            || (includeUnmeasured && measured.warning != nil)
+        else { return nil }
         return CacheItem(
             category: category,
             name: name,

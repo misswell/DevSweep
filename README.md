@@ -85,6 +85,8 @@ git push origin v<version>
 
 依赖缓存回归可用 `swift test --filter DependencyCacheCleanupTests`。覆盖同包多版本批量保护、规则持久化、相邻命名空间、未来版本、本地安装或缺少下载记录的 Maven 制品、预览后变更的下载状态、Git 跟踪变化、活动进程和包含白名单子项的整目录删除。测试只使用临时仓库；真实私有仓库和已安装版本升级需另行验证。
 
+应用缓存漏扫和误报回归可用 `swift test --filter ScannerCoverageTests`。覆盖应用多资料目录、更新包和解包目录、视频渲染中间帧、Colima 虚拟磁盘，以及深度扫描中的开发临时工作区。账户存储、离线数据和符号链接不应成为新增清理候选。Colima 磁盘与可能含有源码或验收证据的临时工作区只读展示，其余新增清理项默认不勾选。
+
 正式 Release 使用 `.github/workflows/release.yml` 在 GitHub Actions 上完成，不依赖发布电脑的钥匙串。该 workflow 复用现有项目的仓库 Secrets：`APPLE_CERTIFICATE_P12`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_DEVELOPER_ID` 和 `APPLE_TEAM_ID`。推送符合版本格式的 tag 后，Actions 会自动测试、签名、公证、装订票据、校验并创建 Release。
 
 GitHub Actions 的 tag 发布还需要配置仓库 Secrets：`APPLE_CERTIFICATE_P12`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_DEVELOPER_ID`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD` 和 `APPLE_TEAM_ID`。workflow 会导入 Developer ID 证书，完成签名、公证、staple 和 Release 资产上传。
