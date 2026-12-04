@@ -3280,6 +3280,20 @@ enum ScheduledMaintenanceOutcome {
     case completed(ScheduledMaintenanceSummary)
 }
 
+struct CleanupWarnings {
+    var cleanup: String?
+    var trashEmptying: String?
+
+    var message: String? {
+        switch (cleanup, trashEmptying) {
+        case let (cleanup?, trash?): return "\(cleanup)\n\n\(trash)"
+        case let (cleanup?, nil): return cleanup
+        case let (nil, trash?): return trash
+        case (nil, nil): return nil
+        }
+    }
+}
+
 @MainActor
 final class DevSweepStore: ObservableObject {
     private static let projectRootsKey = "DevSweep.projectRoots"
@@ -3288,6 +3302,7 @@ final class DevSweepStore: ObservableObject {
     private static let dependencyProtectionRulesKey = "DevSweep.dependencyProtectionRules"
     private static let quickCleanEntriesKey = "DevSweep.quickCleanEntries"
     private static let quickCleanSortKey = "DevSweep.quickCleanSort"
+    private static let hideTrashEmptyingWarningKey = "DevSweep.hideTrashEmptyingWarning"
 
     @Published private(set) var items: [CacheItem] = [] {
         didSet { itemsGeneration &+= 1 }
@@ -3295,7 +3310,8 @@ final class DevSweepStore: ObservableObject {
     @Published private(set) var isScanning = false
     @Published private(set) var isCleaning = false
     @Published private(set) var statusMessage = "准备扫描"
-    @Published private(set) var lastError: String?
+    @Published private(set) var cleanupWarnings = CleanupWarnings()
+    @Published private(set) var showsTrashEmptyingWarnings: Bool
     @Published private(set) var lastReport: ScanReport?
     /// 普通清理成功后的递增标记；发现页据此重新测量受影响的目录。
     @Published private(set) var cleanupGeneration = 0
@@ -3348,6 +3364,7 @@ final class DevSweepStore: ObservableObject {
         self.simulatorInspector = simulatorInspector
         self.simulatorExecutor = simulatorExecutor
         self.trashEmptying = trashEmptying
+        showsTrashEmptyingWarnings = !defaults.bool(forKey: Self.hideTrashEmptyingWarningKey)
         if let saved = defaults.array(forKey: Self.projectRootsKey) as? [String] {
             let configuredRoots = Self.normalizeProjectRoots(saved.map { URL(fileURLWithPath: $0) })
             projectRoots = saved.isEmpty
@@ -3582,7 +3599,7 @@ final class DevSweepStore: ObservableObject {
             return
         }
         isScanning = true
-        lastError = nil
+        clearError()
         pathsCleanedDuringScan = []
         // 重新扫描期间保留上一次的结果，避免界面闪空；新报告完成后一次性替换。
         scanProgress = ScanProgress(phase: "准备扫描")
@@ -4233,13 +4250,7 @@ final class DevSweepStore: ObservableObject {
         let trashBytes = trashReport?.removedBytes ?? 0
         let trashFailureCount = trashReport?.failures.count ?? 0
 
-        // 扫描开始会清空 lastError；扫描前清空废纸篓的部分失败要在这里补回，
-        // 与清理阶段的错误合并展示。
-        if let failures = trashReport?.failures, !failures.isEmpty {
-            let details = failures.prefix(5).joined(separator: "\n")
-            let message = "部分废纸篓项目未能删除：\n\(details)"
-            lastError = lastError.map { "\($0)\n\(message)" } ?? message
-        }
+        recordTrashEmptyingFailures(trashReport?.failures ?? [])
 
         completion(.completed(ScheduledMaintenanceSummary(
             scannedItemCount: scannedItemCount,
@@ -4291,7 +4302,7 @@ final class DevSweepStore: ObservableObject {
               SimulatorCleanupExecutor.matches(path: URL(fileURLWithPath: entry.path), udid: entry.identifier, home: home)
         else { return }
         isCleaning = true
-        lastError = nil
+        clearError()
         statusMessage = "正在核验并删除模拟器设备…"
         let path = URL(fileURLWithPath: entry.path)
         let item = CacheItem(
@@ -4312,7 +4323,7 @@ final class DevSweepStore: ObservableObject {
                 self.applyQuickCleanCleanupResult(report)
                 if report.removed.isEmpty { self.refreshQuickCleanSnapshots(force: true) }
                 if let failure = report.failures.first {
-                    self.lastError = failure.1
+                    self.cleanupWarnings.cleanup = failure.1
                     self.statusMessage = "模拟器未删除：\(failure.1)"
                 } else {
                     self.statusMessage = "已删除模拟器设备，不能从废纸篓恢复；收藏保留并标记失效"
@@ -4333,7 +4344,7 @@ final class DevSweepStore: ObservableObject {
             return
         }
         isCleaning = true
-        lastError = nil
+        clearError()
         statusMessage = "正在把常用项目移入废纸篓…"
         let whitelist = whitelistedPaths
         let roots = projectRoots
@@ -4369,7 +4380,7 @@ final class DevSweepStore: ObservableObject {
                     }
                 } else {
                     let details = report.failures.map { "\($0.0.name)：\($0.1)" }.joined(separator: "\n")
-                    self.lastError = "部分常用项目未能清理：\n\(details)"
+                    self.cleanupWarnings.cleanup = "部分常用项目未能清理：\n\(details)"
                     self.statusMessage = "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败"
                 }
                 completion?(report)
@@ -4418,7 +4429,7 @@ final class DevSweepStore: ObservableObject {
         let selected = items.filter { ids.contains($0.id) && (allowManual || $0.risk != .manual) }
         guard !selected.isEmpty, !isCleaning else { return }
         isCleaning = true
-        lastError = nil
+        clearError()
         let includesDocker = selected.contains { $0.kind == .dockerPrune }
         let includesNonRecoverable = selected.contains { $0.kind.isNonRecoverable }
         let deletionContext = DeletionContext(
@@ -4462,7 +4473,7 @@ final class DevSweepStore: ObservableObject {
                         : "已处理 \(report.removed.count) 项，文件可从废纸篓恢复"
                 } else {
                     let details = report.failures.map { "\($0.0.name)：\($0.1)" }.joined(separator: "\n")
-                    self.lastError = "部分项目未能清理：\n\(details)"
+                    self.cleanupWarnings.cleanup = "部分项目未能清理：\n\(details)"
                     self.statusMessage = includesDocker
                         ? "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败；Docker 或工具资源请查看错误详情"
                         : "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败"
@@ -4472,7 +4483,19 @@ final class DevSweepStore: ObservableObject {
     }
 
     func clearError() {
-        lastError = nil
+        cleanupWarnings = CleanupWarnings()
+    }
+
+    func recordTrashEmptyingFailures(_ failures: [String]) {
+        guard showsTrashEmptyingWarnings, !failures.isEmpty else { return }
+        let details = failures.prefix(5).joined(separator: "\n")
+        cleanupWarnings.trashEmptying = "部分废纸篓项目未能删除：\n\(details)"
+    }
+
+    func setShowsTrashEmptyingWarnings(_ enabled: Bool) {
+        defaults.set(!enabled, forKey: Self.hideTrashEmptyingWarningKey)
+        showsTrashEmptyingWarnings = enabled
+        if !enabled { cleanupWarnings.trashEmptying = nil }
     }
 
     private func persistProjectRoots() {

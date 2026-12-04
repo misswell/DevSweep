@@ -144,8 +144,6 @@ struct ContentView: View {
     @AppStorage("DevSweep.categorySortOrder") private var categorySortOrderRaw = CategorySortOrder.cleanable.rawValue
     @State private var showingConfirmation = false
     @State private var showingQuickCleanHint = false
-    @State private var showingError = false
-    @AppStorage("DevSweep.hideTrashEmptyingWarning") private var hideTrashEmptyingWarning = false
     @State private var showingHelp = false
     @State private var showingSettings = false
     @State private var showingScanDetails = false
@@ -378,45 +376,26 @@ struct ContentView: View {
                 await updater.checkForUpdates()
             }
         }
-        .onChange(of: store.lastError) { value in
-            guard let value else {
-                showingError = false
-                return
-            }
-            // 只屏蔽废纸篓提示；合并了其他清理错误时仍须显示完整内容。
-            guard value.hasPrefix("部分废纸篓项目未能删除：\n") else {
-                showingError = true
-                return
-            }
-            guard !hideTrashEmptyingWarning else {
-                store.clearError()
-                return
-            }
-            DispatchQueue.main.async {
-                guard store.lastError == value else { return }
-                let alert = NSAlert()
-                alert.messageText = "部分项目未能清理"
-                alert.informativeText = value
-                alert.addButton(withTitle: "知道了")
-                alert.showsSuppressionButton = true
-                alert.suppressionButton?.title = "不再提醒"
-                alert.runModal()
-                if alert.suppressionButton?.state == .on {
-                    hideTrashEmptyingWarning = true
-                }
-                if store.lastError == value { store.clearError() }
-            }
-        }
         .onChange(of: store.cleanupGeneration) { _ in
             // 清理会改变磁盘占用；发现页保留当前目录，重新测量后刷新图表和列表。
             if storageDiscovery.report != nil && !storageDiscovery.isScanning {
                 storageDiscovery.rescan()
             }
         }
-        .alert("部分项目未能清理", isPresented: $showingError) {
+        .alert("部分项目未能清理", isPresented: Binding(
+            get: { store.cleanupWarnings.message != nil },
+            set: { if !$0 { store.clearError() } }
+        ), presenting: store.cleanupWarnings) { warnings in
             Button("知道了") { store.clearError() }
-        } message: {
-            Text(store.lastError ?? "")
+                .keyboardShortcut(.defaultAction)
+            if warnings.trashEmptying != nil {
+                Button("下次不再提醒") {
+                    store.setShowsTrashEmptyingWarnings(false)
+                    store.clearError()
+                }
+            }
+        } message: { warnings in
+            Text(warnings.message ?? "")
         }
         .sheet(isPresented: $showingHelp) {
             HelpView()
@@ -2630,6 +2609,11 @@ struct SettingsView: View {
             } message: {
                 Text("开启后，每次执行（包括「立即运行一次」）都会按所选时机永久删除废纸篓里的全部项目，包括你用 Finder 手动删除的文件；这些项目不能从废纸篓恢复，也不会出现在 DevSweep 的扫描结果里。")
             }
+            Toggle("显示废纸篓清理失败提醒", isOn: Binding(
+                get: { store.showsTrashEmptyingWarnings },
+                set: { store.setShowsTrashEmptyingWarnings($0) }
+            ))
+            .toggleStyle(.checkbox)
             if scheduler.autoEmptyTrash {
                 Picker("清空时机", selection: Binding(
                     get: { scheduler.autoEmptyTrashTiming },
