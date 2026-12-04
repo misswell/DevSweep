@@ -1843,7 +1843,7 @@ private struct MiniModeView: View {
         ScrollView {
             LazyVStack(spacing: 8) {
                 ForEach(store.items) { item in
-                    MiniItemRow(item: item, onAddToQuickClean: onAddToQuickClean)
+                    MiniItemRow(item: item, onAddToQuickClean: onAddToQuickClean, onCleanup: onCleanup)
                 }
             }
             .padding(.bottom, 2)
@@ -1976,6 +1976,7 @@ private struct MiniItemRow: View {
     @EnvironmentObject private var store: DevSweepStore
     let item: CacheItem
     let onAddToQuickClean: (CacheItem) -> Void
+    let onCleanup: ([CacheItem]) -> Void
 
     private var isQuickClean: Bool {
         store.isQuickClean(item)
@@ -1989,7 +1990,7 @@ private struct MiniItemRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.checkbox)
-            .disabled(item.risk == .manual || store.isScanning || store.isCleaning)
+            .disabled(item.risk == .manual || item.kind == .temporaryArtifact || store.isScanning || store.isCleaning)
 
             Circle()
                 .fill(item.risk.color)
@@ -2069,6 +2070,15 @@ private struct MiniItemRow: View {
             } label: {
                 Label("复制路径", systemImage: "doc.on.doc")
             }
+            if item.kind == .temporaryArtifact {
+                Divider()
+                Button(role: .destructive) {
+                    onCleanup([item])
+                } label: {
+                    Label("清理这一项", systemImage: "trash")
+                }
+                .disabled(store.isScanning || store.isCleaning)
+            }
         }
     }
 }
@@ -2125,7 +2135,7 @@ private struct CacheItemRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.checkbox)
-            .disabled(item.risk == .manual || actionsDisabled)
+            .disabled(item.risk == .manual || item.kind == .temporaryArtifact || actionsDisabled)
 
             Image(systemName: icon)
                 .font(.title3)
@@ -2255,6 +2265,8 @@ private struct CacheItemRow: View {
         case .requestLogTrim: return "cylinder.split.1x2"
         case .timeMachineSnapshot: return "clock.arrow.circlepath"
         case .trashContents: return "trash"
+        case .temporaryArtifact: return "hammer"
+        case .temporaryWorkspace: return "folder"
         case .trash:
             if item.category.contains("Xcode") || item.category == "XCTest" { return "hammer" }
             if item.category.contains("项目") { return "folder.badge.gearshape" }
@@ -2273,6 +2285,8 @@ private struct CacheItemRow: View {
         case .requestLogTrim: return "就地裁剪日志"
         case .timeMachineSnapshot: return "Time Machine 本地快照"
         case .trashContents: return "清空目录内容"
+        case .temporaryArtifact: return "可重建的临时产物"
+        case .temporaryWorkspace: return "开发临时工作区"
         case .trash: return item.expectedFileIdentity?.kind == .regular ? "缓存文件" : "缓存目录"
         }
     }

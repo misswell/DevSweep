@@ -181,6 +181,7 @@ struct DeletionValidator {
         // 保护路径里、身份未变；真正删除的是它的子项（由 CacheCleaner 逐个移入废纸篓）。
         guard item.kind == .trash
             || item.kind == .trashContents
+            || item.kind == .temporaryArtifact
             || item.kind == .toolCommand
             || item.kind == .simulatorDevice
             || item.kind == .timeMachineSnapshot else {

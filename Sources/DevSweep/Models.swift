@@ -17,21 +17,23 @@ enum CleanupKind: String, Hashable {
     case dockerPrune
     case toolCommand
     case requestLogTrim
+    case temporaryArtifact
+    case temporaryWorkspace
 
     /// 该类型的条目体积不可测量（或与「能不能删」无关），不参与 1 MB 门槛过滤。
     var isSizeAgnostic: Bool {
         switch self {
-        case .timeMachineSnapshot:
+        case .timeMachineSnapshot, .temporaryArtifact:
             return true
         case .trash, .trashContents, .simulatorDevice, .simulatorRuntime,
-             .dockerPrune, .toolCommand, .requestLogTrim:
+             .dockerPrune, .toolCommand, .requestLogTrim, .temporaryWorkspace:
             return false
         }
     }
 
     var isNonRecoverable: Bool {
         switch self {
-        case .trash:
+        case .trash, .temporaryArtifact, .temporaryWorkspace:
             return false
         case .simulatorDevice, .simulatorRuntime, .dockerPrune, .toolCommand,
              .requestLogTrim, .timeMachineSnapshot:
@@ -259,7 +261,7 @@ struct CleanupSelection {
             return true
         case .trashContents:
             return false
-        case .dockerPrune, .toolCommand, .requestLogTrim, .timeMachineSnapshot:
+        case .dockerPrune, .toolCommand, .requestLogTrim, .timeMachineSnapshot, .temporaryArtifact, .temporaryWorkspace:
             return false
         }
     }

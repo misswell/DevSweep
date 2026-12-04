@@ -233,7 +233,7 @@ struct CacheScanner {
         if deepScan, includeSystemCaches,
            home.standardizedFileURL == fileManager.homeDirectoryForCurrentUser.standardizedFileURL {
             items += temporaryWorkspaceItems(
-                at: URL(fileURLWithPath: "/private/tmp"), collector: &collector, progress: progress
+                at: TemporaryWorkspace.systemRoot, collector: &collector, progress: progress
             )
         }
 
@@ -294,9 +294,12 @@ struct CacheScanner {
         // 根条目代表「清空全部」，叶子条目代表「只清其中某项」，两者都由用户自己选。
         // 因此这类条目不做子树折叠，也不能把同名的叶子项裁掉。
         let rootsNotPruning = Set(
-            items.filter { $0.kind == .trashContents }
+            items.filter { $0.kind == .trashContents || $0.kind == .temporaryWorkspace }
                 .map { $0.path.standardizedFileURL.path }
         )
+        let temporaryPaths = Set(items.filter {
+            $0.kind == .temporaryWorkspace || $0.kind == .temporaryArtifact
+        }.map { $0.path.standardizedFileURL.path })
         let candidates = items.enumerated()
             .sorted {
                 let leftDepth = $0.element.path.standardizedFileURL.pathComponents.count
@@ -324,6 +327,7 @@ struct CacheScanner {
                 continue
             }
             let itemPath = item.path.standardizedFileURL.path
+            if item.kind == .trash, temporaryPaths.contains(itemPath) { continue }
             let isCovered = kept.contains { existing in
                 let existingPath = existing.path.standardizedFileURL.path
                 guard !rootsNotPruning.contains(existingPath) else { return false }
@@ -759,54 +763,40 @@ struct CacheScanner {
                               checkedPaths: collector.checkedPaths, skippedPaths: collector.skippedPaths,
                               permissionFailures: collector.permissionFailures))
         let workspaces = childDirectories(at: root, collector: &collector, progress: progress)
-            .filter(isTemporaryDeveloperWorkspace)
+            .filter(TemporaryWorkspace.isDeveloperWorkspace)
+        let artifacts = workspaces.map { TemporaryWorkspace.artifacts(in: $0) }
         // A benchmark workspace can contain millions of files. Share one bounded
         // measurement across the batch and keep the read-only rows if it times out.
-        let measurements = StorageMeasurementService.measure(workspaces, timeout: 120)
-        return workspaces.compactMap { workspace in
-            guard let measured = measurements[workspace.standardizedFileURL.path] else { return nil }
+        let measurements = StorageMeasurementService.measure(artifacts.flatMap { $0 } + workspaces, timeout: 120)
+        return zip(workspaces, artifacts).flatMap { workspace, artifacts -> [CacheItem] in
+            var items = artifacts.compactMap { artifact -> CacheItem? in
+                guard let measured = measurements[artifact.standardizedFileURL.path] else { return nil }
+                return makeItem(
+                    category: "测试产物", name: "临时产物 · \(artifact.lastPathComponent)",
+                    path: artifact, risk: .review,
+                    note: "已识别的可重建构建或基准测试产物；清理前会复核工作区是否仍在使用",
+                    collector: &collector, progress: progress, kind: .temporaryArtifact,
+                    measurement: measured, includeUnmeasured: true
+                )
+            }
+            guard let measured = measurements[workspace.standardizedFileURL.path] else { return items }
             if let warning = measured.warning {
                 collector.skipped(workspace, reason: warning, kind: .unavailable)
             }
-            return makeItem(
+            let remaining = StorageMeasurement(
+                allocatedBytes: max(0, measured.allocatedBytes - items.reduce(0) { $0 + $1.size }),
+                state: measured.state, skippedCount: measured.skippedCount, failureReason: measured.failureReason
+            )
+            if let workspaceItem = makeItem(
                 category: "测试产物", name: "开发临时工作区 · \(workspace.lastPathComponent)",
                 path: workspace, risk: .manual,
-                note: "可能包含测试夹具、临时源码和验收证据；确认任务已结束、所需资料已保存后再手动处理",
-                collector: &collector, progress: progress, measurement: measured, includeUnmeasured: true
-            )
-        }
-    }
-
-    private static func isTemporaryDeveloperWorkspace(_ workspace: URL) -> Bool {
-        guard !workspace.lastPathComponent.hasPrefix("."),
-              workspace.lastPathComponent.range(of: #"\.[0-9a-zA-Z]{6}$"#, options: .regularExpression) != nil,
-              DependencyFile.hasUnredirectedPath(workspace),
-              let attributes = try? fileManager.attributesOfItem(atPath: workspace.path),
-              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-              let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue,
-              permissions & 0o077 == 0,
-              let entries = try? fileManager.contentsOfDirectory(
-                  at: workspace, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-              )
-        else { return false }
-
-        let sourceControl = workspace.appendingPathComponent("source/.git")
-        if DependencyFile.isDirectory(workspace.appendingPathComponent("evidence")),
-           DependencyFile.hasUnredirectedPath(sourceControl),
-           DependencyFile.isDirectory(sourceControl) || DependencyFile.isRegular(sourceControl) {
-            return true
-        }
-        let hasTestOutput = entries.contains { entry in
-            let name = entry.lastPathComponent.lowercased()
-            return (name == "source" || name.hasPrefix("bench-") || name.hasPrefix("perf-")
-                    || name.hasSuffix("deriveddata") || name == "swiftpm-build")
-                && DependencyFile.isDirectory(entry)
-        }
-        return hasTestOutput && entries.contains { entry in
-            let name = entry.lastPathComponent.lowercased()
-            return name.hasSuffix(".log")
-                && ["test", "bench", "perf", "build", "regression"].contains(where: { name.contains($0) })
-                && DependencyFile.isRegular(entry)
+                note: "工作区其余占用，可能包含源码和验收证据；请在确认任务已结束后手动处理",
+                collector: &collector, progress: progress, kind: .temporaryWorkspace,
+                measurement: remaining, includeUnmeasured: true
+            ) {
+                items.append(workspaceItem)
+            }
+            return items
         }
     }
 
@@ -3085,7 +3075,9 @@ struct CacheCleaner {
         trashExecutor: TrashExecuting = FileManagerTrashExecutor(),
         simulatorExecutor: SimulatorCleanupExecuting = SimulatorCleanupExecutor(),
         simulatorRuntimeExecutor: SimulatorRuntimeDeleting = SimulatorRuntimeDeletingExecutor(),
-        timeMachineExecutor: TimeMachineSnapshotDeleting = TimeMachineSnapshotDeletingExecutor()
+        timeMachineExecutor: TimeMachineSnapshotDeleting = TimeMachineSnapshotDeletingExecutor(),
+        temporaryWorkspaceRoot: URL = TemporaryWorkspace.systemRoot,
+        temporaryWorkspaceProcessRunner: ProcessRunning = ProcessRunner.shared
     ) -> CleanupReport {
         var removed: [CacheItem] = []
         var failures: [(CacheItem, String)] = []
@@ -3128,6 +3120,14 @@ struct CacheCleaner {
                 case .trash:
                     try DeletionValidator.validate(item: item, context: context)
                     try trashExecutor.trash(item.path)
+                case .temporaryArtifact:
+                    try TemporaryWorkspace.validateArtifact(
+                        item.path, within: temporaryWorkspaceRoot, processRunner: temporaryWorkspaceProcessRunner
+                    )
+                    try DeletionValidator.validate(item: item, context: context)
+                    try trashExecutor.trash(item.path)
+                case .temporaryWorkspace:
+                    throw DeletionValidationError.unsupportedTarget
                 case .trashContents:
                     // 校验的是「目录本身」：必须是同一身份的真实目录、不在白名单/
                     // 保护路径里。随后逐个把子项移入废纸篓，目录保留。

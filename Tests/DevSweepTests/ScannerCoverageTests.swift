@@ -1438,6 +1438,102 @@ final class ScannerCoverageTests: XCTestCase {
         XCTAssertTrue(items.allSatisfy { $0.risk == .manual && !$0.isSelected })
     }
 
+    func testTemporaryCleanupFindsOnlyVerifiedBuildAndBenchmarkOutput() throws {
+        let root = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("codetime-tests.a1B2c3")
+        try fileManager.createDirectory(
+            at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        let swiftBuild = workspace.appendingPathComponent("swiftpm-build")
+        try createAllocatedCache(at: swiftBuild)
+        try Data("Signature: 8a477f597d28d172789f06886806bc55\n".utf8)
+            .write(to: swiftBuild.appendingPathComponent("CACHEDIR.TAG"))
+        try Data("{}".utf8).write(to: swiftBuild.appendingPathComponent("workspace-state.json"))
+        let derived = workspace.appendingPathComponent("test-DerivedData")
+        let xcodeBuild = derived.appendingPathComponent("Build")
+        try createAllocatedCache(at: xcodeBuild)
+        try createAllocatedCache(at: derived.appendingPathComponent("Logs"))
+        let info = try PropertyListSerialization.data(
+            fromPropertyList: ["WorkspacePath": "/example/Example.xcodeproj"], format: .xml, options: 0
+        )
+        try info.write(to: derived.appendingPathComponent("info.plist"))
+        let fixture = workspace.appendingPathComponent("bench-1m")
+        for name in ["source", "appdata", "cloud"] {
+            try fileManager.createDirectory(at: fixture.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        try createAllocatedFile(at: fixture.appendingPathComponent("source/f1.bin"))
+        try Data().write(to: fixture.appendingPathComponent("appdata/codetime.sqlite"))
+        try Data("V3PERF_RESULT {}\nV3PERF_WORKROOT \(fixture.path)\n".utf8)
+            .write(to: workspace.appendingPathComponent("regression.log"))
+        try createAllocatedCache(at: workspace.appendingPathComponent("source"))
+        try createAllocatedCache(at: workspace.appendingPathComponent("perf-unverified"))
+        try fileManager.createSymbolicLink(
+            at: derived.appendingPathComponent("ModuleCache.noindex"),
+            withDestinationURL: workspace.appendingPathComponent("source")
+        )
+
+        var collector = ScanCollector()
+        let items = CacheScanner.nonOverlappingItems(
+            CacheScanner.temporaryWorkspaceItems(at: root, collector: &collector, progress: { _ in })
+        )
+        let targets = items.filter { $0.kind == .temporaryArtifact }
+        XCTAssertEqual(Set(targets.map { $0.path.path }), Set([swiftBuild.path, xcodeBuild.path, fixture.path]))
+        XCTAssertTrue(targets.allSatisfy {
+            $0.risk == .review && !$0.isSelected && !CleanupSelection.isBatchSelectable($0)
+                && QuickCleanInspector.registrationKind(for: $0) == nil
+        })
+        XCTAssertEqual(items.first(where: { $0.path.path == workspace.path })?.kind, .temporaryWorkspace)
+
+        try Data().write(to: fixture.appendingPathComponent("source/notes.md"))
+        XCTAssertFalse(TemporaryWorkspace.artifacts(in: workspace).contains {
+            $0.standardizedFileURL.path == fixture.path
+        })
+    }
+
+    func testTemporaryArtifactCleanupRechecksActivityWhiteListAndIdentity() throws {
+        let root = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("build-test.a1B2c3")
+        try fileManager.createDirectory(
+            at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        let scratch = workspace.appendingPathComponent("build")
+        try createAllocatedCache(at: scratch)
+        let tag = scratch.appendingPathComponent("CACHEDIR.TAG")
+        try Data("Signature: 8a477f597d28d172789f06886806bc55\n".utf8).write(to: tag)
+        try Data("{}".utf8).write(to: scratch.appendingPathComponent("workspace-state.json"))
+        try Data().write(to: workspace.appendingPathComponent("swift-test.log"))
+        var collector = ScanCollector()
+        let items = CacheScanner.temporaryWorkspaceItems(at: root, collector: &collector, progress: { _ in })
+        let artifact = try XCTUnwrap(items.first { $0.kind == .temporaryArtifact })
+        let trash = TemporaryTestTrash()
+
+        func clean(_ runner: TemporaryTestProcess, protected: [URL] = []) -> CleanupReport {
+            CacheCleaner.clean(
+                [artifact],
+                context: DeletionContext(whitelistedPaths: protected, projectRoots: [], allowedPaths: [scratch]),
+                trashExecutor: trash, temporaryWorkspaceRoot: root, temporaryWorkspaceProcessRunner: runner
+            )
+        }
+        XCTAssertEqual(clean(TemporaryTestProcess(path: workspace.appendingPathComponent("source").path)).failures.count, 1)
+        XCTAssertEqual(clean(TemporaryTestProcess(path: nil)).failures.count, 1)
+        let idle = TemporaryTestProcess(path: "/System")
+        XCTAssertEqual(clean(idle, protected: [scratch.appendingPathComponent("cache.bin")]).failures.count, 1)
+        XCTAssertTrue(trash.paths.isEmpty)
+        XCTAssertEqual(clean(idle).removed.count, 1)
+        XCTAssertEqual(trash.paths.map(\.path), [scratch.path])
+
+        try fileManager.removeItem(at: tag)
+        XCTAssertEqual(clean(idle).failures.count, 1, "扫描后失去缓存标记时不得删除")
+        try Data("Signature: 8a477f597d28d172789f06886806bc55\n".utf8).write(to: tag)
+        let displaced = workspace.appendingPathComponent("displaced")
+        try fileManager.moveItem(at: scratch, to: displaced)
+        try fileManager.copyItem(at: displaced, to: scratch)
+        XCTAssertEqual(clean(idle).failures.count, 1, "路径被替换后不得删除新目录")
+        XCTAssertEqual(trash.paths.count, 1)
+    }
+
     /// 参考 PureMac / dusty 补齐的规则：浏览器缓存、通信类 App 缓存、Unity / Go 模块缓存、
     /// 邮件附件。每一条都必须被扫描器真正发现，并且风险等级按预期（缓存 .safe、
     /// 离线内容/附件 .review），否则这些目录会继续被静默漏扫。
@@ -1532,4 +1628,18 @@ final class ScannerCoverageTests: XCTestCase {
 /// 扫描测试用：不读取本机真实 Runtime 清单。
 struct EmptySimulatorRuntimeListing: SimulatorRuntimeListing {
     func runtimes() throws -> [SimulatorRuntimeInfo] { [] }
+}
+
+private struct TemporaryTestProcess: ProcessRunning {
+    let path: String?
+
+    func run(executable: URL, arguments: [String], environment: [String: String]?, timeout: TimeInterval) -> ProcessResult? {
+        path.map { ProcessResult(status: 0, stdout: Data("p123\0\nf cwd\0n\($0)\0\n".utf8),
+                                 stderr: Data(), timedOut: false) }
+    }
+}
+
+private final class TemporaryTestTrash: TrashExecuting {
+    var paths: [URL] = []
+    func trash(_ url: URL) throws { paths.append(url) }
 }
