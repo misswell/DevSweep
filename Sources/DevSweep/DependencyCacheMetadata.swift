@@ -137,15 +137,13 @@ enum GitCacheProtection {
     enum Status { case untracked, tracked, unknown }
 
     static func read(at root: URL, runner: ProcessRunning = ProcessRunner.shared) -> Self {
-        let gitVariables = ProcessInfo.processInfo.environment.keys.filter { $0.hasPrefix("GIT_") }
         let env = URL(fileURLWithPath: "/usr/bin/env")
-        let command = gitVariables.sorted().flatMap { ["-u", $0] }
-            + ["LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "/usr/bin/git", "-c", "core.fsmonitor=false", "-C", root.path]
+        let command = gitCommand(at: root)
         guard let probe = runner.run(executable: env, arguments: command + ["rev-parse", "--is-inside-work-tree"],
                                      environment: nil, timeout: 5), !probe.timedOut else { return .unknown }
         if probe.status == 128,
            String(data: probe.stderr, encoding: .utf8)?.hasPrefix("fatal: not a git repository") == true {
-            return hasGitMarker(atOrAbove: root) ? .unknown : .untracked
+            return workTree(containing: root) == nil ? .untracked : .unknown
         }
         guard probe.status == 0, String(data: probe.stdout, encoding: .utf8) == "true\n",
               let listing = runner.run(executable: env, arguments: command + ["ls-files", "--cached", "-z", "--", "."],
@@ -162,13 +160,37 @@ enum GitCacheProtection {
         return .trackedPaths(protected)
     }
 
-    private static func hasGitMarker(atOrAbove root: URL) -> Bool {
-        var path = root
+    static func workTree(containing url: URL) -> URL? {
+        var path = url.standardizedFileURL
         while path.path != "/" {
-            if FileManager.default.fileExists(atPath: path.appendingPathComponent(".git").path) { return true }
+            let marker = path.appendingPathComponent(".git")
+            if (try? FileManager.default.attributesOfItem(atPath: marker.path)) != nil { return path }
             path.deleteLastPathComponent()
         }
-        return false
+        return nil
+    }
+
+    static func currentStatus(for target: URL, in root: URL) -> Status {
+        let relative = target.pathComponents.dropFirst(root.pathComponents.count)
+        guard let first = relative.first, first.lowercased() != ".git" else { return .tracked }
+        let relativePath = relative.joined(separator: "/")
+        if !relativePath.utf8.allSatisfy({ $0 < 128 }) {
+            return read(at: root).status(for: target)
+        }
+        let pathspec = ":(icase,literal)" + relativePath
+        let result = ProcessRunner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/env"),
+            arguments: gitCommand(at: root) + ["ls-files", "--cached", "-z", "--", pathspec],
+            timeout: 5
+        )
+        guard let result, result.status == 0, !result.timedOut else { return .unknown }
+        return result.stdout.isEmpty ? .untracked : .tracked
+    }
+
+    private static func gitCommand(at root: URL) -> [String] {
+        let gitVariables = ProcessInfo.processInfo.environment.keys.filter { $0.hasPrefix("GIT_") }
+        return gitVariables.sorted().flatMap { ["-u", $0] }
+            + ["LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "/usr/bin/git", "-c", "core.fsmonitor=false", "-C", root.path]
     }
 
     func status(for path: URL) -> Status {

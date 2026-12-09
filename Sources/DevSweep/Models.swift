@@ -185,16 +185,17 @@ struct CacheItem: Identifiable, Hashable {
     /// 非空表示目录里有无法统计的内容，`size` 只是下限。
     let sizeWarning: String?
     let details: String
-    let risk: RiskLevel
+    var risk: RiskLevel
     let kind: CleanupKind
     let identifier: String?
     let toolAction: ToolCleanupAction?
     let dependencyRepository: DependencyRepository?
     let expectedFileIdentity: FileIdentity?
-    let note: String
+    var note: String
     /// 风险徽章文字覆盖：XCTest clone 等动态状态项需要显示
     /// 「可安全清理 / 正在测试 / 无法确认状态」，而不是通用风险标题。
-    let statusTitle: String?
+    var statusTitle: String?
+    var projectRoot: URL? = nil
     var isSelected: Bool
 
     init(

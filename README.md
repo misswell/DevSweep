@@ -11,6 +11,8 @@ DevSweep 是一个原生 SwiftUI macOS 开发者缓存清理工具，面向 Xcod
 - 磁盘发现页默认只读：未知、系统管理、开发环境和 AI 模型条目无法加入清理。只有内置缓存规则或项目生成物规则明确识别的条目，才能在详情中显式加入本次清理；加入后仍需在清理列表确认，执行前会重新验证路径、白名单和文件身份。清理完成后自动重新测量当前发现目录。
 - 新增「后台进程」页：扫描运行中的 iOS Simulator、独立的 agent-browser/无头测试浏览器、旧版 Codex 崩溃报告，以及运行超过一小时的 mas 查询任务；展示运行时间、PID、进程树、RSS 合计和识别依据。默认不勾选，用户确认后关闭或结束所选任务；模拟器通过单设备 `simctl shutdown` 正常关机并保留数据，进程树只发送 SIGTERM。执行前重新核验进程启动时间、用户、可执行文件和进程树，状态变化时跳过；构建/测试期间保护模拟器，安装任务、当前应用及其祖先进程受保护，不按运行时长清理一般 Node/Python/MCP 服务。
 - 按 Xcode、CoreSimulator、XCTest、Docker、项目生成物、包管理器、语言工具链、CI/CD、AI/ML、JVM、IDE、数据库工具和 API/调试工具分类展示占用，并按空间从大到小排列。
+- 「项目构建物」把同一 Git 仓库中的生成物按子目录展开，未使用 Git 的项目按项目标识归组。父级复选框可以选择当前结果中整组可批量清理的条目，折叠的子项也会选中，部分选中用短横线表示。Git 跟踪的文件及其目录显示为受保护，清理前再次核对索引。
+- 深度扫描识别 `/private/tmp` 直属的自定义 Xcode DerivedData 和独立 `.xcresult`。缓存、编译输出和测试结果可以分别确认，保留归档目录，检测到 Xcode、构建或测试活动时跳过。
 - 扫描常见开发者缓存白名单，不扫描照片、文档、邮件或整个磁盘；目录占用使用 macOS `du` 校准，避免只读到目录元数据而漏报大缓存。
 - 默认发现 `~/Code`、`~/Projects`、`~/Developer`、`~/Development`、`~/Work`、`~/src`、`~/workspace`、`~/www`、`~/GitHub` 以及存在时的 `~/.codex/worktrees`、`~/.claude/worktrees`，也支持添加多个项目根目录并持久化保存；不会把整个 `~/.codex` 或 `~/.claude` 当作项目根。
 - 深度扫描项目目录，查找 `target`、`node_modules`、`.build`、`Pods`、`build`、`build-*`、`dist`、`output`、`release-v<版本>`、带版本号的项目发布包、`.next`、`.turbo`、`.dart_tool`、Python 缓存、测试产物等生成物；Xcode 自定义 `build-*` 目录必须同时位于 Xcode 项目根目录并具备多个 DerivedData 特征，避免按名称误报。

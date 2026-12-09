@@ -102,6 +102,7 @@ struct MiniModeWindowPlacement {
 /// Sidebar 不再用一个 `selectedCategory: String` 承担全部导航。
 enum SidebarDestination: Hashable {
     case all
+    case projectArtifacts
     case quickClean
     case whitelist
     case backgroundProcesses
@@ -116,6 +117,7 @@ enum SidebarDestination: Hashable {
     func items(from items: [CacheItem]) -> [CacheItem] {
         switch self {
         case .all: return items
+        case .projectArtifacts: return items.filter { $0.projectRoot != nil }
         case .category(let category): return items.filter { $0.category == category }
         case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage: return []
         }
@@ -139,6 +141,7 @@ struct ContentView: View {
     @StateObject private var xcodeRuntimeSource = XcodeRuntimeSource()
     @State private var onlySelected = false
     @State private var onlyQuickClean = false
+    @State private var expandedProjectFolders: Set<String> = []
     @AppStorage("DevSweep.onlyLarge") private var onlyLarge = false
     @AppStorage("DevSweep.largeThresholdMB") private var largeThresholdMB = 1_024
     @AppStorage("DevSweep.categorySortOrder") private var categorySortOrderRaw = CategorySortOrder.cleanable.rawValue
@@ -185,7 +188,7 @@ struct ContentView: View {
 
     private var showsCacheList: Bool {
         switch destination {
-        case .all, .category: return true
+        case .all, .projectArtifacts, .category: return true
         case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage: return false
         }
     }
@@ -214,6 +217,7 @@ struct ContentView: View {
     private var scopeName: String {
         switch destination {
         case .all: return "全部项目"
+        case .projectArtifacts: return "项目构建物"
         case .category(let category): return category
         case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage:
             return "当前页面"
@@ -275,6 +279,7 @@ struct ContentView: View {
     private var headerTitle: String {
         switch destination {
         case .all: return "开发者垃圾清理"
+        case .projectArtifacts: return "项目构建物"
         case .quickClean: return "常用清理"
         case .whitelist: return "白名单"
         case .backgroundProcesses: return "后台进程"
@@ -450,6 +455,13 @@ struct ContentView: View {
                     )
                     .tag(SidebarDestination.all)
                     SidebarRow(
+                        title: "项目构建物",
+                        subtitle: "按项目和子目录选择",
+                        icon: "folder.badge.gearshape",
+                        size: nil
+                    )
+                    .tag(SidebarDestination.projectArtifacts)
+                    SidebarRow(
                         title: "常用清理",
                         subtitle: "\(store.quickCleanEntries.count) 个常用项目 · 按类型清理",
                         icon: "bolt.fill",
@@ -565,7 +577,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     switch destination {
-                    case .all, .category:
+                    case .all, .projectArtifacts, .category:
                         // 每帧只过滤一次：`visibleItems` 是计算属性，之前在同一个
                         // body 里被引用 8 次，等价于 8 趟全量过滤 + 8 次数组分配。
                         let items = visibleItems
@@ -585,6 +597,17 @@ struct ContentView: View {
                                 title: emptyStateTitle,
                                 message: emptyStateMessage
                             )
+                        } else if destination == .projectArtifacts {
+                            LazyVStack(spacing: 10) {
+                                ForEach(ProjectArtifactGroup.make(from: items)) { group in
+                                    ProjectArtifactGroupView(
+                                        group: group,
+                                        expanded: $expandedProjectFolders,
+                                        onClean: onCleanSingleItem,
+                                        onAddToQuickClean: { requestAddToQuickClean([$0]) }
+                                    )
+                                }
+                            }
                         } else {
                             LazyVStack(spacing: 10) {
                                 ForEach(items) { item in
@@ -1028,7 +1051,7 @@ struct ContentView: View {
         var sawSelectable = false
         var sawSelected = false
         var sawUnselected = false
-        for item in items where item.risk != .manual {
+        for item in items where CleanupSelection.isBatchSelectable(item) {
             sawSelectable = true
             if item.isSelected { sawSelected = true } else { sawUnselected = true }
             if sawSelected && sawUnselected { break }
@@ -1041,7 +1064,7 @@ struct ContentView: View {
 
     private func allSelected(in items: [CacheItem]) -> Bool {
         var sawSelectable = false
-        for item in items where item.risk != .manual {
+        for item in items where CleanupSelection.isBatchSelectable(item) {
             sawSelectable = true
             if !item.isSelected { return false }
         }
@@ -2093,6 +2116,77 @@ private struct SidebarRow: View {
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+private struct ProjectArtifactGroupView: View {
+    @EnvironmentObject private var store: DevSweepStore
+    let group: ProjectArtifactGroup
+    @Binding var expanded: Set<String>
+    let onClean: (CacheItem) -> Void
+    let onAddToQuickClean: (CacheItem) -> Void
+
+    private var isExpanded: Bool { expanded.contains(group.id) }
+    private var isFullySelected: Bool {
+        !group.selectableIDs.isEmpty && group.selectedCount == group.selectableIDs.count
+    }
+
+    private var selectionIcon: String {
+        if isFullySelected { return "checkmark.square.fill" }
+        return group.selectedCount > 0 ? "minus.square" : "square"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    if isExpanded {
+                        expanded.remove(group.id)
+                    } else {
+                        expanded.insert(group.id)
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .frame(width: 16, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(isExpanded ? "折叠目录" : "展开目录")
+                Button {
+                    store.setSelected(ids: group.selectableIDs, selected: !isFullySelected)
+                } label: {
+                    Image(systemName: selectionIcon)
+                        .frame(width: 20, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .disabled(group.selectableIDs.isEmpty || store.isScanning || store.isCleaning)
+                .accessibilityLabel("选择 \(group.path.lastPathComponent) 的构建物")
+                .accessibilityValue("已选 \(group.selectedCount) 项，共 \(group.selectableIDs.count) 项可选")
+                Label(group.path.lastPathComponent, systemImage: "folder")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .help(group.path.devSweepDisplayPath)
+                Spacer()
+                Text(group.size.text)
+                    .font(.subheadline.monospacedDigit())
+            }
+            .padding(10)
+            .background(.background, in: RoundedRectangle(cornerRadius: 8))
+
+            if isExpanded {
+                VStack(spacing: 8) {
+                    ForEach(group.children) { child in
+                        ProjectArtifactGroupView(
+                            group: child, expanded: $expanded,
+                            onClean: onClean, onAddToQuickClean: onAddToQuickClean
+                        )
+                    }
+                    ForEach(group.directItems) { item in
+                        CacheItemRow(item: item, onClean: onClean, onAddToQuickClean: onAddToQuickClean)
+                    }
+                }
+                .padding(.leading, 20)
+            }
+        }
     }
 }
 

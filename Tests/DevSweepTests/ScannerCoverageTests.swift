@@ -1491,6 +1491,104 @@ final class ScannerCoverageTests: XCTestCase {
         })
     }
 
+    func testStandaloneXcodeArtifactsProtectReleaseArchivesAndActiveTests() throws {
+        let root = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: root) }
+        let derived = root.appendingPathComponent("custom-dd")
+        let modules = derived.appendingPathComponent("ModuleCache.noindex")
+        let release = derived.appendingPathComponent("Build/Products/Release-iphoneos")
+        let archive = derived.appendingPathComponent("Build/Archives/Keep.xcarchive")
+        let result = root.appendingPathComponent("UI Tests.xcresult")
+        let interrupted = root.appendingPathComponent("Interrupted.xcresult")
+        let lookalike = root.appendingPathComponent("Important.xcresult/Data")
+        let blobID = "0~" + String(repeating: "A", count: 86) + "=="
+        for path in [modules, release, archive, result.appendingPathComponent("Data"), lookalike] {
+            try createAllocatedCache(at: path)
+        }
+        try createAllocatedFile(at: interrupted.appendingPathComponent("Data/data.\(blobID)"))
+        try createAllocatedFile(at: interrupted.appendingPathComponent("Data/refs.\(blobID)"))
+        try PropertyListSerialization.data(
+            fromPropertyList: ["WorkspacePath": "/example/Example.xcodeproj"], format: .xml, options: 0
+        ).write(to: derived.appendingPathComponent("info.plist"))
+        try PropertyListSerialization.data(
+            fromPropertyList: ["version": ["major": 3, "minor": 60]], format: .xml, options: 0
+        ).write(to: result.appendingPathComponent("Info.plist"))
+
+        var collector = ScanCollector()
+        let items = CacheScanner.temporaryWorkspaceItems(at: root, collector: &collector, progress: { _ in })
+        XCTAssertEqual(Set(items.map { $0.path.path }), Set([modules.path, release.path, result.path, interrupted.path]))
+        XCTAssertTrue(items.allSatisfy {
+            $0.kind == .temporaryArtifact && $0.risk == .review && !CleanupSelection.isBatchSelectable($0)
+        })
+        XCTAssertTrue(items.first { $0.path.path == release.path }?.note.contains("Release") == true)
+        XCTAssertTrue(items.first { $0.path.path == interrupted.path }?.name.hasPrefix("未完成") == true)
+
+        let noOpenFiles = TemporaryTestProcess(path: "/System")
+        for activity in [XcodeActivity.unknown, .buildOrTestRunning("xcodebuild"), .xcodeRunning("Xcode")] {
+            XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(
+                result, within: root, processRunner: noOpenFiles, xcodeActivity: { activity }
+            ))
+        }
+        XCTAssertNoThrow(try TemporaryWorkspace.validateArtifact(
+            result, within: root, processRunner: noOpenFiles, xcodeActivity: { .idle }
+        ))
+        XCTAssertNoThrow(try TemporaryWorkspace.validateArtifact(
+            interrupted, within: root, processRunner: noOpenFiles, xcodeActivity: { .idle }
+        ))
+        try Data().write(to: interrupted.appendingPathComponent("Data/keep.txt"))
+        XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(
+            interrupted, within: root, processRunner: noOpenFiles, xcodeActivity: { .idle }
+        ))
+        try fileManager.removeItem(at: result.appendingPathComponent("Info.plist"))
+        XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(
+            result, within: root, processRunner: noOpenFiles, xcodeActivity: { .idle }
+        ))
+    }
+
+    func testProjectTreeProtectsTrackedOutputsAndRechecksAfterScan() throws {
+        let root = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: root) }
+        let repo = root.appendingPathComponent("Repo")
+        let tracked = repo.appendingPathComponent("site/dist")
+        let dependencies = repo.appendingPathComponent("site/node_modules")
+        let cache = repo.appendingPathComponent("server/.pytest_cache")
+        for path in [tracked, dependencies, cache] { try createAllocatedCache(at: path) }
+
+        func git(_ arguments: [String]) throws {
+            let result = try XCTUnwrap(ProcessRunner.run(
+                executable: URL(fileURLWithPath: "/usr/bin/git"), arguments: ["-C", repo.path] + arguments
+            ))
+            XCTAssertEqual(result.status, 0, String(decoding: result.stderr, as: UTF8.self))
+        }
+        try git(["init", "--quiet"])
+        try git(["add", "--force", "--", "site/dist/cache.bin"])
+
+        let report = CacheScanner.scan(
+            projectRoots: [root], deepScan: true, home: root, includeSystemCaches: false,
+            simulatorRuntimeLister: EmptySimulatorRuntimeListing(), progress: { _ in }, environment: [:]
+        )
+        let projects = SidebarDestination.projectArtifacts.items(from: report.items)
+        XCTAssertEqual(Set(projects.compactMap { $0.projectRoot?.path }), [repo.path])
+        let protected = try XCTUnwrap(projects.first { $0.path.path == tracked.path })
+        let before = try XCTUnwrap(projects.first { $0.path.path == dependencies.path })
+        XCTAssertEqual(protected.risk, .manual)
+        XCTAssertFalse(SelectionMemory.restore([protected], from: [tracked.path: true])[0].isSelected)
+
+        let selected = SelectionMemory.restore(projects, from: [tracked.path: true, cache.path: true])
+        let group = try XCTUnwrap(ProjectArtifactGroup.make(from: selected).first)
+        XCTAssertEqual(group.selectableIDs.count, 2)
+        XCTAssertEqual(group.selectedCount, 1)
+        XCTAssertEqual(group.children.first { $0.path.lastPathComponent == "site" }?.selectableIDs, [before.id])
+        XCTAssertFalse(group.selectableIDs.contains(protected.id))
+
+        let context = DeletionContext(whitelistedPaths: [], projectRoots: [repo], home: root)
+        XCTAssertNoThrow(try DeletionValidator.validate(item: before, context: context))
+        try git(["add", "--force", "--", "site/node_modules/cache.bin"])
+        XCTAssertThrowsError(try DeletionValidator.validate(item: before, context: context)) { error in
+            XCTAssertEqual(error as? DeletionValidationError, .gitTracked)
+        }
+    }
+
     func testTemporaryArtifactCleanupRechecksActivityWhiteListAndIdentity() throws {
         let root = try temporaryDirectory()
         defer { try? fileManager.removeItem(at: root) }

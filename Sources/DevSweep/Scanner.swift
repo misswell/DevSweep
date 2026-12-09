@@ -762,13 +762,24 @@ struct CacheScanner {
         progress(ScanProgress(phase: phase, currentPath: root.devSweepDisplayPath,
                               checkedPaths: collector.checkedPaths, skippedPaths: collector.skippedPaths,
                               permissionFailures: collector.permissionFailures))
-        let workspaces = childDirectories(at: root, collector: &collector, progress: progress)
-            .filter(TemporaryWorkspace.isDeveloperWorkspace)
+        let directories = childDirectories(at: root, collector: &collector, progress: progress)
+        let workspaces = directories.filter(TemporaryWorkspace.isDeveloperWorkspace)
+        let xcodeArtifacts = directories.flatMap(TemporaryWorkspace.standaloneXcodeArtifacts)
         let artifacts = workspaces.map { TemporaryWorkspace.artifacts(in: $0) }
         // A benchmark workspace can contain millions of files. Share one bounded
         // measurement across the batch and keep the read-only rows if it times out.
-        let measurements = StorageMeasurementService.measure(artifacts.flatMap { $0 } + workspaces, timeout: 120)
-        return zip(workspaces, artifacts).flatMap { workspace, artifacts -> [CacheItem] in
+        let measuredPaths = artifacts.flatMap { $0 } + workspaces + xcodeArtifacts.map(\.path)
+        let measurements = StorageMeasurementService.measure(measuredPaths, timeout: 120)
+        let standaloneItems = xcodeArtifacts.compactMap { artifact -> CacheItem? in
+            guard let measured = measurements[artifact.path.standardizedFileURL.path] else { return nil }
+            return makeItem(
+                category: "测试产物", name: artifact.name,
+                path: artifact.path, risk: .review, note: artifact.note,
+                collector: &collector, progress: progress, kind: .temporaryArtifact,
+                measurement: measured, includeUnmeasured: true
+            )
+        }
+        let workspaceItems = zip(workspaces, artifacts).flatMap { workspace, artifacts -> [CacheItem] in
             var items = artifacts.compactMap { artifact -> CacheItem? in
                 guard let measured = measurements[artifact.standardizedFileURL.path] else { return nil }
                 return makeItem(
@@ -798,6 +809,7 @@ struct CacheScanner {
             }
             return items
         }
+        return workspaceItems + standaloneItems
     }
 
     private static func dynamicItems(
@@ -2052,7 +2064,33 @@ struct CacheScanner {
             // and count nested target/build/cache folders a second time.
             enumerator.skipDescendants()
         }
-        return items
+        return annotateProjectArtifacts(items, within: root)
+    }
+
+    private static func annotateProjectArtifacts(_ items: [CacheItem], within scanRoot: URL) -> [CacheItem] {
+        var gitIndexes: [URL: GitCacheProtection] = [:]
+        return items.map { candidate in
+            var item = candidate
+            if let repo = GitCacheProtection.workTree(containing: item.path) {
+                item.projectRoot = repo
+                if gitIndexes[repo] == nil { gitIndexes[repo] = GitCacheProtection.read(at: repo) }
+                let status = item.path.path == repo.path ? .tracked : gitIndexes[repo]?.status(for: item.path)
+                if status != .untracked {
+                    item.risk = .manual
+                    item.isSelected = false
+                    item.statusTitle = status == .tracked ? "Git 跟踪保护" : "Git 状态未知"
+                    let reason = status == .tracked ? "含 Git 跟踪文件或仓库元数据" : "无法读取 Git 索引"
+                    item.note = "\(reason)，已保护。 \(item.note)"
+                }
+            } else {
+                var directory = item.path.deletingLastPathComponent()
+                while directory.path != scanRoot.path && !hasProjectMarker(directory) {
+                    directory.deleteLastPathComponent()
+                }
+                item.projectRoot = directory
+            }
+            return item
+        }
     }
 
     /// 把 cargo `target/` 拆成 artifact 级条目。返回 nil 表示这不是 cargo target，

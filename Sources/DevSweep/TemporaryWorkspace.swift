@@ -8,6 +8,88 @@ enum TemporaryWorkspace {
         "Build", "ModuleCache.noindex", "CompilationCache.noindex",
         "SDKStatCaches.noindex", "SDKExplicitPrecompiledModules"
     ]
+    private static let standaloneCacheNames = derivedDataCaches.subtracting(["Build"]).union(["Index.noindex"])
+
+    struct XcodeArtifact {
+        let path: URL
+        let name: String
+        let note: String
+    }
+
+    static func standaloneXcodeArtifacts(at directory: URL) -> [XcodeArtifact] {
+        guard isOwnedDirectory(directory, onVolumeOf: directory.deletingLastPathComponent()) else { return [] }
+        if directory.pathExtension.lowercased() == "xcresult" {
+            return testResult(at: directory).map { [$0] } ?? []
+        }
+        guard let workspace = readPlist(in: directory, named: "info.plist")?["WorkspacePath"] as? String,
+              workspace.hasPrefix("/"),
+              ["xcodeproj", "xcworkspace"].contains(URL(fileURLWithPath: workspace).pathExtension.lowercased())
+        else { return [] }
+
+        let label = directory.lastPathComponent
+        let caches = children(of: directory).filter {
+            standaloneCacheNames.contains($0.lastPathComponent) && isOwnedDirectory($0, onVolumeOf: directory)
+        }
+        let build = directory.appendingPathComponent("Build")
+        let intermediates = build.appendingPathComponent("Intermediates.noindex")
+        let disposable = caches + (isOwnedDirectory(intermediates, onVolumeOf: directory) ? [intermediates] : [])
+        var artifacts = disposable.map { cache in
+            XcodeArtifact(path: cache, name: "\(label) · \(cache.lastPathComponent)",
+                          note: "自定义 DerivedData 的缓存或编译中间文件，Xcode 可重新生成")
+        }
+        let products = build.appendingPathComponent("Products")
+        for configuration in children(of: products) where isOwnedDirectory(configuration, onVolumeOf: directory) {
+            let name = configuration.lastPathComponent
+            let note = name.lowercased().hasPrefix("release")
+                ? "Release 编译输出；请单独确认没有需要保留的发布或签名产物"
+                : "编译输出；请确认不再需要当前 App 或构建产物"
+            artifacts.append(XcodeArtifact(path: configuration, name: "\(label) · \(name)", note: note))
+        }
+        return artifacts
+    }
+
+    private static func testResult(at directory: URL) -> XcodeArtifact? {
+        let data = directory.appendingPathComponent("Data")
+        guard isOwnedDirectory(data, onVolumeOf: directory) else { return nil }
+        let version = readPlist(in: directory, named: "Info.plist")?["version"] as? [String: Any]
+        if (version?["major"] as? Int ?? 0) > 0 {
+            return XcodeArtifact(
+                path: directory, name: "Xcode 测试结果 · \(directory.lastPathComponent)",
+                note: "测试结果、日志及覆盖率报告；请确认不再需要作为验收或排查证据"
+            )
+        }
+
+        // Xcode can leave a content-addressed Data store before finalizing Info.plist.
+        // Require its exact layout and at least one matching payload/reference pair.
+        guard children(of: directory).map(\.lastPathComponent) == ["Data"],
+              let blobs = try? fileManager.contentsOfDirectory(
+                at: data, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+              ),
+              blobs.allSatisfy({ blob in
+                  guard blob.lastPathComponent.range(
+                    of: #"\A(?:data|refs)\.0~[A-Za-z0-9_-]{86}==\z"#, options: .regularExpression
+                  ) != nil,
+                  let values = try? blob.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                  else { return false }
+                  return values.isRegularFile == true && values.isSymbolicLink != true
+              })
+        else { return nil }
+        let names = Set(blobs.map(\.lastPathComponent))
+        guard names.contains(where: { $0.hasPrefix("data.") && names.contains("refs.\($0.dropFirst(5))") })
+        else { return nil }
+        return XcodeArtifact(
+            path: directory, name: "未完成的 Xcode 测试结果 · \(directory.lastPathComponent)",
+            note: "测试结果包尚未写完；如需排查中断的测试，请先保留"
+        )
+    }
+
+    private static func readPlist(in directory: URL, named name: String) -> [String: Any]? {
+        let plist = directory.appendingPathComponent(name)
+        guard DependencyFile.isRegular(plist), DependencyFile.hasUnredirectedPath(plist),
+              let data = DependencyFile.readSmallFile(plist, limit: 32 * 1024)
+        else { return nil }
+        return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
+    }
 
     static func isDeveloperWorkspace(_ workspace: URL) -> Bool {
         guard !workspace.lastPathComponent.hasPrefix("."),
@@ -71,16 +153,29 @@ enum TemporaryWorkspace {
     static func validateArtifact(
         _ path: URL,
         within root: URL = systemRoot,
-        processRunner: ProcessRunning = ProcessRunner.shared
+        processRunner: ProcessRunning = ProcessRunner.shared,
+        xcodeActivity: () -> XcodeActivity = { XcodeActivityInspector.runningActivity(runner: ProcessRunner.shared) }
     ) throws {
         let standardized = path.standardizedFileURL
-        let rootPath = root.standardizedFileURL.path
-        let parent = standardized.deletingLastPathComponent()
-        let workspace = parent.deletingLastPathComponent().path == rootPath ? parent : parent.deletingLastPathComponent()
-        guard workspace.deletingLastPathComponent().path == rootPath,
-              isDeveloperWorkspace(workspace),
-              artifacts(in: workspace).contains(where: { $0.standardizedFileURL.path == standardized.path })
+        let root = root.standardizedFileURL
+        let relative = standardized.pathComponents.dropFirst(root.pathComponents.count)
+        guard PathWhitelist.contains(standardized, in: [root]), let name = relative.first else {
+            throw DeletionValidationError.unsupportedTarget
+        }
+        let workspace = root.appendingPathComponent(name)
+        let originalArtifact = isDeveloperWorkspace(workspace)
+            && artifacts(in: workspace).contains { $0.standardizedFileURL.path == standardized.path }
+        let xcodeArtifact = !originalArtifact && standaloneXcodeArtifacts(at: workspace)
+            .contains { $0.path.standardizedFileURL.path == standardized.path }
+        guard originalArtifact || xcodeArtifact
         else { throw DeletionValidationError.unsupportedTarget }
+        if xcodeArtifact {
+            switch xcodeActivity() {
+            case .idle: break
+            case .unknown: throw TemporaryWorkspaceCleanupError.activityUnavailable
+            case .xcodeRunning, .buildOrTestRunning: throw TemporaryWorkspaceCleanupError.inUse
+            }
+        }
         guard let volumes = fileManager.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []),
               !volumes.contains(where: { $0.standardizedFileURL.path.hasPrefix(standardized.path + "/") })
         else { throw DeletionValidationError.unsupportedTarget }

@@ -92,6 +92,8 @@ enum DeletionValidationError: LocalizedError, Equatable {
     case pathChanged
     case unsupportedTarget
     case dependencyRepository
+    case gitTracked
+    case gitStatusUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -111,6 +113,10 @@ enum DeletionValidationError: LocalizedError, Equatable {
             return "目标类型不支持自动清理"
         case .dependencyRepository:
             return "目标涉及 Yarn 或 Maven 仓库，请使用「按包清理」"
+        case .gitTracked:
+            return "目标包含 Git 跟踪的文件或仓库元数据，已跳过"
+        case .gitStatusUnavailable:
+            return "无法确认目标的 Git 跟踪状态，已跳过"
         }
     }
 }
@@ -276,6 +282,9 @@ struct DeletionValidator {
         if item.kind == .simulatorDevice, currentIdentity.kind != .directory {
             throw DeletionValidationError.unsupportedTarget
         }
+        if (item.kind == .trash || item.kind == .temporaryArtifact), repository == nil {
+            try validateGitTracking(at: standardized)
+        }
     }
 
     /// 「加入常用清理」前的资格检查：默认只允许目录，安装包可显式允许普通文件，
@@ -318,6 +327,16 @@ struct DeletionValidator {
               !containsExact(physical, in: protectedPaths)
         else {
             throw DeletionValidationError.protectedPath
+        }
+        try validateGitTracking(at: standardized)
+    }
+
+    private static func validateGitTracking(at path: URL) throws {
+        guard let root = GitCacheProtection.workTree(containing: path) else { return }
+        switch GitCacheProtection.currentStatus(for: path, in: root) {
+        case .untracked: break
+        case .tracked: throw DeletionValidationError.gitTracked
+        case .unknown: throw DeletionValidationError.gitStatusUnavailable
         }
     }
 
