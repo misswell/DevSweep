@@ -3302,6 +3302,7 @@ final class DevSweepStore: ObservableObject {
     private static let dependencyProtectionRulesKey = "DevSweep.dependencyProtectionRules"
     private static let quickCleanEntriesKey = "DevSweep.quickCleanEntries"
     private static let quickCleanSortKey = "DevSweep.quickCleanSort"
+    private static let hideCleanupWarningKey = "DevSweep.hideCleanupWarning"
     private static let hideTrashEmptyingWarningKey = "DevSweep.hideTrashEmptyingWarning"
 
     @Published private(set) var items: [CacheItem] = [] {
@@ -3311,6 +3312,7 @@ final class DevSweepStore: ObservableObject {
     @Published private(set) var isCleaning = false
     @Published private(set) var statusMessage = "准备扫描"
     @Published private(set) var cleanupWarnings = CleanupWarnings()
+    @Published private(set) var showsCleanupWarnings: Bool
     @Published private(set) var showsTrashEmptyingWarnings: Bool
     @Published private(set) var lastReport: ScanReport?
     /// 普通清理成功后的递增标记；发现页据此重新测量受影响的目录。
@@ -3364,6 +3366,7 @@ final class DevSweepStore: ObservableObject {
         self.simulatorInspector = simulatorInspector
         self.simulatorExecutor = simulatorExecutor
         self.trashEmptying = trashEmptying
+        showsCleanupWarnings = !defaults.bool(forKey: Self.hideCleanupWarningKey)
         showsTrashEmptyingWarnings = !defaults.bool(forKey: Self.hideTrashEmptyingWarningKey)
         if let saved = defaults.array(forKey: Self.projectRootsKey) as? [String] {
             let configuredRoots = Self.normalizeProjectRoots(saved.map { URL(fileURLWithPath: $0) })
@@ -4323,7 +4326,7 @@ final class DevSweepStore: ObservableObject {
                 self.applyQuickCleanCleanupResult(report)
                 if report.removed.isEmpty { self.refreshQuickCleanSnapshots(force: true) }
                 if let failure = report.failures.first {
-                    self.cleanupWarnings.cleanup = failure.1
+                    self.recordCleanupWarning(failure.1)
                     self.statusMessage = "模拟器未删除：\(failure.1)"
                 } else {
                     self.statusMessage = "已删除模拟器设备，不能从废纸篓恢复；收藏保留并标记失效"
@@ -4380,7 +4383,7 @@ final class DevSweepStore: ObservableObject {
                     }
                 } else {
                     let details = report.failures.map { "\($0.0.name)：\($0.1)" }.joined(separator: "\n")
-                    self.cleanupWarnings.cleanup = "部分常用项目未能清理：\n\(details)"
+                    self.recordCleanupWarning("部分常用项目未能清理：\n\(details)")
                     self.statusMessage = "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败"
                 }
                 completion?(report)
@@ -4473,7 +4476,7 @@ final class DevSweepStore: ObservableObject {
                         : "已处理 \(report.removed.count) 项，文件可从废纸篓恢复"
                 } else {
                     let details = report.failures.map { "\($0.0.name)：\($0.1)" }.joined(separator: "\n")
-                    self.cleanupWarnings.cleanup = "部分项目未能清理：\n\(details)"
+                    self.recordCleanupWarning("部分项目未能清理：\n\(details)")
                     self.statusMessage = includesDocker
                         ? "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败；Docker 或工具资源请查看错误详情"
                         : "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败"
@@ -4484,6 +4487,17 @@ final class DevSweepStore: ObservableObject {
 
     func clearError() {
         cleanupWarnings = CleanupWarnings()
+    }
+
+    func recordCleanupWarning(_ details: String) {
+        guard showsCleanupWarnings, !details.isEmpty else { return }
+        cleanupWarnings.cleanup = details
+    }
+
+    func setShowsCleanupWarnings(_ enabled: Bool) {
+        defaults.set(!enabled, forKey: Self.hideCleanupWarningKey)
+        showsCleanupWarnings = enabled
+        if !enabled { cleanupWarnings.cleanup = nil }
     }
 
     func recordTrashEmptyingFailures(_ failures: [String]) {

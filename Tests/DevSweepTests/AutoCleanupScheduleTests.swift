@@ -144,11 +144,51 @@ final class AutoCleanupScheduleTests: XCTestCase {
         XCTAssertTrue(reloaded.cleanupWarnings.message?.contains("没有访问权限") == true)
     }
 
+    @MainActor
+    func testDismissingCleanupWarningsPersistsAndCanBeReenabled() throws {
+        let name = "DevSweepCleanupWarning-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = DevSweepStore(defaults: defaults)
+
+        XCTAssertTrue(store.showsCleanupWarnings)
+        store.recordCleanupWarning("Adobe 扩展运行日志没有访问权限")
+        XCTAssertNotNil(store.cleanupWarnings.cleanup)
+
+        store.setShowsCleanupWarnings(false)
+        XCTAssertNil(store.cleanupWarnings.message)
+        let reloaded = DevSweepStore(defaults: defaults)
+        XCTAssertFalse(reloaded.showsCleanupWarnings)
+        reloaded.recordCleanupWarning("新的清理错误")
+        XCTAssertNil(reloaded.cleanupWarnings.message)
+
+        reloaded.setShowsCleanupWarnings(true)
+        reloaded.recordCleanupWarning("新的清理错误")
+        XCTAssertTrue(reloaded.cleanupWarnings.message?.contains("新的清理错误") == true)
+    }
+
+    @MainActor
+    func testSuppressingCleanupWarningsKeepsExistingTrashWarning() throws {
+        let name = "DevSweepMixedWarning-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = DevSweepStore(defaults: defaults)
+
+        store.recordCleanupWarning("Adobe 扩展运行日志没有访问权限")
+        store.recordTrashEmptyingFailures(["废纸篓没有访问权限"])
+        store.setShowsCleanupWarnings(false)
+
+        XCTAssertNil(store.cleanupWarnings.cleanup)
+        XCTAssertTrue(store.cleanupWarnings.trashEmptying?.contains("废纸篓没有访问权限") == true)
+    }
+
     func testTrashWarningCanBeRemovedFromCombinedCleanupMessage() {
         var warnings = CleanupWarnings(cleanup: "构建缓存清理失败", trashEmptying: "没有废纸篓访问权限")
         XCTAssertEqual(warnings.message, "构建缓存清理失败\n\n没有废纸篓访问权限")
         warnings.trashEmptying = nil
         XCTAssertEqual(warnings.message, "构建缓存清理失败")
+        warnings.cleanup = nil
+        XCTAssertNil(warnings.message)
     }
 }
 

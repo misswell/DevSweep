@@ -89,7 +89,7 @@ git push origin v<version>
 
 深度扫描在「测试产物」列出 `/private/tmp` 中有生成证据的 SwiftPM、Xcode 和 CodeTime 本地基准测试产物。可从条目菜单逐项移入废纸篓，清理前复核缓存标记、目录身份、白名单与进程占用。工作区其余空间和 Colima 磁盘只读显示。
 
-清空废纸篓失败时可选「下次不再提醒」，也可在设置中重新开启。即使同一批任务有其他清理错误，废纸篓提醒也可以单独关闭。偏好持久化和混合错误的回归测试位于 `AutoCleanupScheduleTests`。
+项目清理失败和清空废纸篓失败时可分别选择「下次不再提醒」，也可在设置中重新开启对应提醒。关闭一种提醒不会隐藏另一种失败，偏好会跨重启保存。回归测试位于 `AutoCleanupScheduleTests`。
 
 正式 Release 使用 `.github/workflows/release.yml` 在 GitHub Actions 上完成，不依赖发布电脑的钥匙串。该 workflow 复用现有项目的仓库 Secrets：`APPLE_CERTIFICATE_P12`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_DEVELOPER_ID` 和 `APPLE_TEAM_ID`。推送符合版本格式的 tag 后，Actions 会自动测试、签名、公证、装订票据、校验并创建 Release。
 

@@ -388,10 +388,14 @@ struct ContentView: View {
         ), presenting: store.cleanupWarnings) { warnings in
             Button("知道了") { store.clearError() }
                 .keyboardShortcut(.defaultAction)
-            if warnings.trashEmptying != nil {
+            if warnings.cleanup != nil {
                 Button("下次不再提醒") {
+                    store.setShowsCleanupWarnings(false)
+                }
+            }
+            if warnings.trashEmptying != nil {
+                Button(warnings.cleanup == nil ? "下次不再提醒" : "下次不再提醒废纸篓清理失败") {
                     store.setShowsTrashEmptyingWarnings(false)
-                    store.clearError()
                 }
             }
         } message: { warnings in
@@ -2612,6 +2616,11 @@ struct SettingsView: View {
             Toggle("显示废纸篓清理失败提醒", isOn: Binding(
                 get: { store.showsTrashEmptyingWarnings },
                 set: { store.setShowsTrashEmptyingWarnings($0) }
+            ))
+            .toggleStyle(.checkbox)
+            Toggle("显示项目清理失败提醒", isOn: Binding(
+                get: { store.showsCleanupWarnings },
+                set: { store.setShowsCleanupWarnings($0) }
             ))
             .toggleStyle(.checkbox)
             if scheduler.autoEmptyTrash {
