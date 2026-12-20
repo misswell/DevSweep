@@ -3115,7 +3115,9 @@ struct CacheCleaner {
         simulatorRuntimeExecutor: SimulatorRuntimeDeleting = SimulatorRuntimeDeletingExecutor(),
         timeMachineExecutor: TimeMachineSnapshotDeleting = TimeMachineSnapshotDeletingExecutor(),
         temporaryWorkspaceRoot: URL = TemporaryWorkspace.systemRoot,
-        temporaryWorkspaceProcessRunner: ProcessRunning = ProcessRunner.shared
+        temporaryWorkspaceProcessRunner: ProcessRunning = ProcessRunner.shared,
+        smartRules: [String: SmartRule] = [:],
+        smartActivity: SmartActivity = SmartActivity()
     ) -> CleanupReport {
         var removed: [CacheItem] = []
         var failures: [(CacheItem, String)] = []
@@ -3156,6 +3158,14 @@ struct CacheCleaner {
                 }
                 switch item.kind {
                 case .trash:
+                    if let rule = smartRules[item.path.path] {
+                        guard rule.validates(item.path, home: context.home, whitelist: context.whitelistedPaths) else {
+                            throw DeletionValidationError.unsupportedTarget
+                        }
+                        if let reason = smartActivity.protection(for: item.path) {
+                            throw NSError(domain: "DevSweep", code: 4, userInfo: [NSLocalizedDescriptionKey: reason])
+                        }
+                    }
                     try DeletionValidator.validate(item: item, context: context)
                     try trashExecutor.trash(item.path)
                 case .temporaryArtifact:
@@ -3714,7 +3724,9 @@ final class DevSweepStore: ObservableObject {
     }
 
     func isQuickClean(_ item: CacheItem) -> Bool {
-        QuickCleanRegistry.contains(item.path, in: quickCleanEntries)
+        if QuickCleanRegistry.contains(item.path, in: quickCleanEntries) { return true }
+        guard item.category == "应用缓存", let entry = coveringRule(item.path) else { return false }
+        return !PathWhitelist.overlaps(item.path, protectedPaths: (entry.exclusions ?? []).map { URL(fileURLWithPath: $0) })
     }
 
     private var scannedDependencyRepositories: [DependencyRepository] {
@@ -3848,7 +3860,7 @@ final class DevSweepStore: ObservableObject {
                 entry.id == conflict || conflict.hasPrefix(entry.id + "/") || entry.id.hasPrefix(conflict + "/")
             }
         }
-        if hadConflicts {
+        if hadConflicts || quickCleanEntries.contains(where: { $0.smartRule != nil }) {
             replaceQuickCleanEntries(QuickCleanRegistry.normalized(quickCleanEntries.filter { entry in
                 !conflictKeys.contains { conflict in
                     entry.id == conflict || conflict.hasPrefix(entry.id + "/") || entry.id.hasPrefix(conflict + "/")
@@ -3870,13 +3882,66 @@ final class DevSweepStore: ObservableObject {
         guard updated.count != whitelistedPaths.count else { return }
         whitelistedPaths = updated
         persistWhitelist()
+        if quickCleanEntries.contains(where: { $0.smartRule != nil }) { refreshQuickCleanSnapshots(force: true) }
         rebuildItems()
         showTransientNotice("已移出白名单")
     }
 
+    func suggestedRule(for item: CacheItem) -> SmartRule? {
+        guard item.category == "应用缓存", item.kind == .trash, item.risk != .manual,
+              let rule = SmartRule.infer(item.path, home: home),
+              rule.validates(item.path, home: home, whitelist: whitelistedPaths) else { return nil }
+        return rule
+    }
+
+    func suggestedRule(for entry: QuickCleanEntry) -> SmartRule? {
+        entry.smartRule == nil ? entry.proposedRule(home: home) : nil
+    }
+
+    func previewProvider() -> @Sendable (SmartRule) -> [QuickCleanSnapshot] {
+        let home = home, whitelist = whitelistedPaths
+        return { rule in rule.preview(home: home, whitelist: whitelist) }
+    }
+
+    private func coveringRule(_ url: URL) -> QuickCleanEntry? {
+        guard quickCleanEntries.contains(where: { $0.smartRule != nil }),
+              let rule = SmartRule.infer(url, home: home) else { return nil }
+        return quickCleanEntries.first { $0.smartRule == rule }
+    }
+
+    private func saveQuickClean(_ entries: [QuickCleanEntry]) {
+        // An upgrade replaces all fixed versions in that exact family, so a fixed
+        // entry cannot silently bypass a later exclusion or activity check.
+        let rules = Set(entries.compactMap(\.smartRule))
+        let merged = entries.filter { entry in
+            guard entry.smartRule == nil else { return true }
+            let url = URL(fileURLWithPath: entry.path)
+            return !rules.contains { $0.accepts(url, home: home) || $0.conflictsWithFixedPath(url) }
+        }
+        replaceQuickCleanEntries(QuickCleanRegistry.normalized(merged), persist: true)
+        refreshQuickCleanSnapshots(force: true)
+    }
+
+    func upgradeToSmart(_ entry: QuickCleanEntry) {
+        guard !isScanning, !isCleaning, quickCleanEntries.contains(entry),
+              let rule = suggestedRule(for: entry), coveringRule(URL(fileURLWithPath: entry.path)) == nil else { return }
+        saveQuickClean(quickCleanEntries + [entry.upgraded(to: rule)])
+        showTransientNotice("已升级为智能规则")
+    }
+
+    func setExcluded(_ path: String, excluded: Bool, for entry: QuickCleanEntry) {
+        guard !isScanning, !isCleaning, quickCleanEntries.contains(entry),
+              let rule = entry.smartRule, rule.accepts(URL(fileURLWithPath: path), home: home) else { return }
+        var updated = entry
+        var paths = Set(entry.exclusions ?? [])
+        if excluded { paths.insert(path) } else { paths.remove(path) }
+        updated.exclusions = paths.sorted()
+        saveQuickClean(quickCleanEntries.map { $0.id == entry.id ? updated : $0 })
+    }
+
     /// 收藏与清理授权分开：模拟器需逐次确认，系统缓存仅供手动查看。
     @discardableResult
-    func addToQuickClean(_ items: [CacheItem]) -> (added: Int, rejected: Int) {
+    func addToQuickClean(_ items: [CacheItem], authorizedRules: Set<SmartRule> = []) -> (added: Int, rejected: Int) {
         guard !items.isEmpty, !isScanning, !isCleaning else { return (0, items.count) }
         let whitelist = whitelistedPaths
         var newEntries: [QuickCleanEntry] = []
@@ -3887,6 +3952,8 @@ final class DevSweepStore: ObservableObject {
                   item.expectedFileIdentity == identity,
                   !PathWhitelist.contains(item.path, in: whitelist),
                   !whitelist.contains(where: { XCTestDeviceLocator.isInside($0, of: item.path) }),
+                  coveringRule(item.path) == nil,
+                  !quickCleanEntries.contains(where: { $0.smartRule?.conflictsWithFixedPath(item.path) == true }),
                   !QuickCleanRegistry.contains(item.path, in: quickCleanEntries)
             else {
                 rejected += 1
@@ -3907,25 +3974,34 @@ final class DevSweepStore: ObservableObject {
                     continue
                 }
             }
-            newEntries.append(QuickCleanEntry(
+            let entry = QuickCleanEntry(
                 path: QuickCleanRegistry.key(for: item.path),
                 displayName: item.name,
                 category: item.category,
                 dateAdded: Date(),
                 targetKind: kind,
-                identifier: kind == .simulatorDevice ? item.identifier : nil
-            ))
+                identifier: kind == .simulatorDevice ? item.identifier : nil,
+                exactPath: true
+            )
+            if let rule = entry.proposedRule(home: home), authorizedRules.contains(rule) {
+                guard rule.validates(item.path, home: home, whitelist: whitelist) else {
+                    rejected += 1
+                    continue
+                }
+                if !newEntries.contains(where: { $0.smartRule == rule }) {
+                    newEntries.append(entry.upgraded(to: rule))
+                }
+            } else {
+                newEntries.append(entry)
+            }
         }
         guard !newEntries.isEmpty else {
             showTransientNotice("没有可加入常用清理的项目", icon: "exclamationmark.circle.fill")
             return (0, rejected)
         }
-        replaceQuickCleanEntries(
-            QuickCleanRegistry.normalized(quickCleanEntries + newEntries), persist: true
-        )
-        refreshQuickCleanSnapshots(force: true)
+        saveQuickClean(quickCleanEntries + newEntries)
 
-        let added = newEntries.count
+        let added = newEntries.filter { quickCleanEntries.contains($0) }.count
         if rejected > 0 {
             showTransientNotice("已加入常用清理 \(added) 项，\(rejected) 项不支持")
         } else {
@@ -4001,16 +4077,21 @@ final class DevSweepStore: ObservableObject {
     }
 
     func removeFromQuickClean(_ entry: QuickCleanEntry) {
-        removeFromQuickClean(paths: [URL(fileURLWithPath: entry.path)])
+        guard !isScanning, !isCleaning else { return }
+        saveQuickClean(quickCleanEntries.filter { $0.id != entry.id })
+        showTransientNotice("已移出常用清理")
     }
 
     func removeFromQuickClean(paths: [URL]) {
         guard !paths.isEmpty, !isScanning, !isCleaning else { return }
         let keys = Set(paths.map { QuickCleanRegistry.key(for: $0) })
-        replaceQuickCleanEntries(
-            quickCleanEntries.filter { !keys.contains($0.id) }, persist: true
-        )
-        refreshQuickCleanSnapshots(force: true)
+        saveQuickClean(quickCleanEntries.filter { !keys.contains($0.id) }.map { entry in
+            guard let rule = entry.smartRule else { return entry }
+            var updated = entry
+            let excluded = paths.filter { rule.accepts($0, home: home) }.map(QuickCleanRegistry.key)
+            updated.exclusions = Set(entry.exclusions ?? []).union(excluded).sorted()
+            return updated
+        })
         showTransientNotice("已移出常用清理")
     }
 
@@ -4071,7 +4152,7 @@ final class DevSweepStore: ObservableObject {
             context.setPhase("正在核对磁盘占用")
             let snapshots = QuickCleanInspector.snapshots(
                 for: resolution.entries, home: home,
-                simulatorInspector: inspector, notes: resolution.notes,
+                simulatorInspector: inspector, notes: resolution.notes, whitelist: whitelist,
                 isCancelled: { context.isCancelled },
                 onProgress: { partial in
                     context.advance(partial.count)
@@ -4136,7 +4217,7 @@ final class DevSweepStore: ObservableObject {
     /// 一键清理：用户加入常用清理即代表长期授权，不再弹二次确认。
     /// 目录被清理后 Entry 保留，目录重新生成后仍可继续一键清理。
     func cleanAllQuickClean() {
-        cleanQuickCleanEntries(cleanableQuickCleanSnapshots.map(\.entry))
+        cleanQuickCleanEntries(cleanableQuickCleanSnapshots.map(\.entry), displayedOnly: true)
     }
 
     /// 菜单栏和定时任务使用：不要求先刷新快照，直接对全部自动授权条目执行。
@@ -4166,7 +4247,7 @@ final class DevSweepStore: ObservableObject {
     }
 
     func cleanQuickClean(_ entries: [QuickCleanEntry]) {
-        cleanQuickCleanEntries(entries)
+        cleanQuickCleanEntries(entries, displayedOnly: true)
     }
 
     /// 定时任务：先完整扫描，再清理常用清理中自动授权的条目；
@@ -4376,8 +4457,18 @@ final class DevSweepStore: ObservableObject {
 
     private func cleanQuickCleanEntries(
         _ entries: [QuickCleanEntry],
+        displayedOnly: Bool = false,
         completion: ((CleanupReport) -> Void)? = nil
     ) {
+        var displayed: [String: FileIdentity] = [:]
+        if displayedOnly {
+            for entry in entries where entry.smartRule != nil {
+                for match in quickCleanSnapshotByID[entry.id]?.matches ?? [] where match.canClean {
+                    displayed[match.entry.path] = match.fileIdentity
+                }
+            }
+        }
+        let permitted = displayedOnly ? displayed : nil
         let targets = QuickCleanRegistry.normalized(entries.filter { $0.isAutomatic && quickCleanEntries.contains($0) })
         // 常用清理自带磁盘核验，不依赖普通扫描的结果，因此普通扫描进行中也可以执行。
         guard !targets.isEmpty, !isCleaning else {
@@ -4395,7 +4486,8 @@ final class DevSweepStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // 执行前重新读取磁盘状态，生成刚刚捕获 FileIdentity 的执行条目；
             // 仍然走 CacheCleaner + DeletionValidator，白名单永远拥有最高优先级。
-            let freshItems = QuickCleanInspector.executableItems(for: targets)
+            let plan = QuickCleanPlan(entries: targets, home: home, whitelist: whitelist, displayed: permitted)
+            let freshItems = plan.items
             let context = DeletionContext(
                 whitelistedPaths: whitelist,
                 projectRoots: roots,
@@ -4403,7 +4495,7 @@ final class DevSweepStore: ObservableObject {
                 allowedPaths: freshItems.map(\.path),
                 dependencyRepositories: repositories
             )
-            let report = CacheCleaner.clean(freshItems, context: context)
+            let report = CacheCleaner.clean(freshItems, context: context, smartRules: plan.rulesByPath)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isCleaning = false

@@ -151,6 +151,7 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var showingScanDetails = false
     @State private var pendingCleanupItems: [CacheItem] = []
+    @State private var smartRequest: SmartRuleRequest?
     @State private var pendingQuickCleanItems: [CacheItem] = []
     @State private var savedNormalWindowFrame: NSRect?
     @AppStorage("DevSweep.miniMode") private var miniMode = false
@@ -357,6 +358,9 @@ struct ContentView: View {
                     ? "将处理 \(pendingCleanupItems.count) 项，共 \(pendingCleanupSize.text)\(pendingCleanupSize.note.map { "（\($0)）" } ?? "")。部分项目会通过开发工具自己的清理命令执行，不会进入废纸篓；普通目录会移入废纸篓。"
                     : "将处理 \(pendingCleanupItems.count) 项，共 \(pendingCleanupSize.text)\(pendingCleanupSize.note.map { "（\($0)）" } ?? "")。运行中的模拟器、未登记目录和手动项目不会自动删除。"
             )
+        }
+        .sheet(item: $smartRequest) { request in
+            SmartRuleSheet(request: request)
         }
         .alert("加入常用清理？", isPresented: $showingQuickCleanHint) {
             Button("加入常用清理") {
@@ -772,8 +776,16 @@ struct ContentView: View {
         showingConfirmation = true
     }
 
-    /// 第一次加入常用清理时出现一次安全说明，之后不再重复。
     private func requestAddToQuickClean(_ items: [CacheItem]) {
+        // “不再提示”仅适用于普通收藏，不能替用户授权新规则。
+        let suggestions = items.compactMap { store.suggestedRule(for: $0) }
+        if !suggestions.isEmpty {
+            smartRequest = SmartRuleRequest(
+                rules: Set(suggestions).sorted { $0.id < $1.id },
+                action: .add(items, ordinaryCount: items.count - suggestions.count)
+            )
+            return
+        }
         if quickCleanHintAcknowledged {
             store.addToQuickClean(items)
             return
@@ -1256,6 +1268,7 @@ private struct TransientNoticeView: View {
 /// 常用清理页面：独立展示长期授权目录，不要求先完整扫描。
 private struct QuickCleanPageView: View {
     @EnvironmentObject private var store: DevSweepStore
+    @State private var upgradeRequest: SmartRuleRequest?
     @State private var pendingSimulator: QuickCleanEntry?
     @State private var pendingIdentity: FileIdentity?
     @State private var showingSimulatorConfirmation = false
@@ -1283,6 +1296,9 @@ private struct QuickCleanPageView: View {
                     ForEach(store.quickCleanRows) { row in
                         QuickCleanEntryRow(
                             row: row,
+                            onUpgrade: { rule in
+                                upgradeRequest = SmartRuleRequest(rules: [rule], action: .upgrade(row.entry))
+                            },
                             onClean: {
                                 if row.entry.isSimulator {
                                     pendingSimulator = row.entry
@@ -1296,6 +1312,9 @@ private struct QuickCleanPageView: View {
                     }
                 }
             }
+        }
+        .sheet(item: $upgradeRequest) { request in
+            SmartRuleSheet(request: request)
         }
         .onAppear {
             store.refreshQuickCleanSnapshots()
@@ -1430,6 +1449,7 @@ private struct QuickCleanHeaderCard: View {
 private struct QuickCleanEntryRow: View {
     @EnvironmentObject private var store: DevSweepStore
     let row: QuickCleanRow
+    let onUpgrade: (SmartRule) -> Void
     let onClean: () -> Void
 
     private var entry: QuickCleanEntry { row.entry }
@@ -1440,6 +1460,24 @@ private struct QuickCleanEntryRow: View {
     }
 
     var body: some View {
+        Group {
+            if let rule = entry.smartRule {
+                SmartRuleRow(rule: rule, entry: entry, snapshot: snapshot, onClean: onClean)
+            } else {
+                ordinaryRow
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(.background)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(0.07))
+        }
+    }
+
+    private var ordinaryRow: some View {
         HStack(spacing: 12) {
             Image(systemName: entry.isSimulator ? "iphone.gen3" : (entry.isManual ? "lock.shield" : (entry.isCargoBuildFile ? "hammer" : (entry.isUpdateArchive ? "archivebox" : "folder"))))
                 .font(.title3)
@@ -1499,6 +1537,14 @@ private struct QuickCleanEntryRow: View {
             .help(entry.isManual ? "在 Finder 中查看，需手动处理" : (entry.isSimulator ? "逐项确认后使用 simctl 删除，不可恢复" : "直接移入废纸篓"))
 
             Menu {
+                if let rule = store.suggestedRule(for: entry) {
+                    Button {
+                        onUpgrade(rule)
+                    } label: {
+                        Label("升级为智能收藏…", systemImage: "sparkles")
+                    }
+                    .disabled(store.isScanning || store.isCleaning)
+                }
                 Button {
                     store.removeFromQuickClean(entry)
                 } label: {
@@ -1526,14 +1572,6 @@ private struct QuickCleanEntryRow: View {
             }
             .menuStyle(.borderlessButton)
             .help("操作")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(.background)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.primary.opacity(0.07))
         }
     }
 

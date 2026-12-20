@@ -55,7 +55,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$ ]]; then
             echo "Invalid release tag: $RELEASE_TAG"
             exit 1
           fi
@@ -63,7 +63,8 @@ jobs:
           version=$(/usr/libexec/PlistBuddy \
             -c 'Print :CFBundleShortVersionString' Info.plist)
 
-          if [[ "${RELEASE_TAG#v}" != "$version" ]]; then
+          numeric_tag="${RELEASE_TAG%%-beta.*}"
+          if [[ "${numeric_tag#v}" != "$version" ]]; then
             echo "Tag version does not match Info.plist"
             echo "tag=$RELEASE_TAG plist=$version"
             exit 1
@@ -126,10 +127,13 @@ jobs:
             echo "::error::Release $RELEASE_TAG 已存在，拒绝覆盖已发布资产；请使用新版本号重新发布"
             exit 1
           else
-            gh release create "$RELEASE_TAG" \
+            flags=(--verify-tag)
+            if [[ "$RELEASE_TAG" == *-beta.* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${flags[@]}" \
               "$zip_path" \
               --repo "$GITHUB_REPOSITORY" \
-              --verify-tag \
               --title "DevSweep $RELEASE_TAG" \
               --generate-notes
           fi

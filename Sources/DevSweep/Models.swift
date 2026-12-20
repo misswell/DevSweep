@@ -478,6 +478,11 @@ struct QuickCleanEntry: Codable, Hashable, Identifiable {
     var targetKind: TargetKind? = nil
     var identifier: String? = nil
 
+    var smartRule: SmartRule? = nil
+    var exclusions: [String]? = nil
+    // nil retains legacy single-file rebinding. New fixed entries never rebind.
+    var exactPath: Bool? = nil
+
     var isUpdateArchive: Bool { targetKind == .updateArchive }
     var isCargoBuildFile: Bool { targetKind == .cargoBuildFile }
     var allowsRegularFile: Bool { isUpdateArchive || isCargoBuildFile }
@@ -486,13 +491,14 @@ struct QuickCleanEntry: Codable, Hashable, Identifiable {
     var isAutomatic: Bool { !isSimulator && !isManual }
 
     var modeTitle: String {
+        if smartRule != nil { return "智能规则" }
         if isSimulator { return "需确认删除" }
         if isManual { return "手动处理" }
         return "一键清理"
     }
 
     var id: String {
-        URL(fileURLWithPath: path).standardizedFileURL.path
+        smartRule?.id ?? URL(fileURLWithPath: path).standardizedFileURL.path
     }
 }
 
@@ -511,7 +517,11 @@ struct QuickCleanSnapshot: Identifiable, Equatable {
     var size: Int64 { measurement.allocatedBytes }
 
     var id: String { entry.id }
-    var canClean: Bool { exists && fileIdentity != nil && protection == nil && !entry.isManual }
+    var matches: [QuickCleanSnapshot] = []
+    var canClean: Bool {
+        if entry.smartRule != nil { return matches.contains(where: \.canClean) }
+        return exists && fileIdentity != nil && protection == nil && !entry.isManual
+    }
     var isSizeComplete: Bool { measurement.isComplete }
 }
 

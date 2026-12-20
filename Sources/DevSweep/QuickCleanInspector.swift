@@ -42,7 +42,7 @@ enum QuickCleanInspector {
         var notes: [String: String] = [:]
         for entry in entries {
             let url = URL(fileURLWithPath: entry.path)
-            guard entry.isUpdateArchive,
+            guard entry.isUpdateArchive, entry.smartRule == nil, entry.exactPath != true,
                   let familyKey = versionFamilyKey(for: url),
                   FileIdentity.capture(url) == nil
             else {
@@ -130,7 +130,7 @@ enum QuickCleanInspector {
     }
 
     private static func validatedIdentity(for entry: QuickCleanEntry) -> FileIdentity? {
-        guard entry.isAutomatic else { return nil }
+        guard entry.isAutomatic, entry.smartRule == nil else { return nil }
         let url = URL(fileURLWithPath: entry.path)
         guard (try? DeletionValidator.validateQuickCleanRegistration(
             path: url, allowRegularFile: entry.allowsRegularFile
@@ -256,6 +256,7 @@ enum QuickCleanInspector {
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         simulatorInspector: SimulatorCleanupInspecting = SimulatorCleanupExecutor(),
         notes: [String: String] = [:],
+        whitelist: [URL] = [],
         isCancelled: () -> Bool = { false },
         onProgress: (([QuickCleanSnapshot]) -> Void)? = nil
     ) -> [QuickCleanSnapshot] {
@@ -265,6 +266,24 @@ enum QuickCleanInspector {
 
         for (index, entry) in entries.enumerated() where entry.isAutomatic {
             if isCancelled() { break }
+            if let rule = entry.smartRule {
+                guard entry.proposedRule(home: home) == rule else {
+                    slots[index] = invalidAutomaticSnapshot(for: entry, note: "规则与原始路径不符，请重新授权")
+                    continue
+                }
+                let matches = rule.preview(home: home, whitelist: whitelist, excluding: entry.exclusions ?? [],
+                                           isCancelled: isCancelled)
+                let ready = matches.filter(\.canClean)
+                let measurement = StorageMeasurement(
+                    allocatedBytes: ready.reduce(0) { $0 + $1.size },
+                    state: ready.allSatisfy(\.isSizeComplete) ? .complete : .partial
+                )
+                slots[index] = QuickCleanSnapshot(
+                    entry: entry, exists: !matches.isEmpty, measurement: measurement, fileIdentity: nil,
+                    protection: ready.isEmpty ? matches.first?.protection : nil, matches: matches
+                )
+                continue
+            }
             guard let identity = validatedIdentity(for: entry) else {
                 slots[index] = invalidAutomaticSnapshot(for: entry, note: notes[entry.id])
                 continue
