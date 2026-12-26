@@ -1380,6 +1380,173 @@ final class ScannerCoverageTests: XCTestCase {
         XCTAssertTrue(known.contains(disk.standardizedFileURL.path))
     }
 
+    func testT3CodexNpmCacheRequiresExpectedStructureAndScope() throws {
+        var homes: [URL] = []
+        defer { for home in homes { try? fileManager.removeItem(at: home) } }
+
+        func makeHome() throws -> URL {
+            let home = try temporaryDirectory()
+            homes.append(home)
+            return home
+        }
+
+        let relativeCache = ".t3/caches/npm/%40openai%2Fcodex/_cacache"
+        let blob = "content-v2/sha512/ab/cd/" + String(repeating: "e", count: 124)
+        let validHome = try makeHome()
+        let validCache = validHome.appendingPathComponent(relativeCache)
+        try createAllocatedFile(at: validCache.appendingPathComponent(blob))
+
+        let adjacentDirectories = [
+            ".t3/logs",
+            ".t3/sessions",
+            ".t3/caches/npm/_logs",
+            ".t3/caches/npm/%40openai%2Fcodex/logs",
+            ".t3/caches/npm/%40openai%2Fcodex/sessions"
+        ]
+        for relative in adjacentDirectories {
+            try createAllocatedCache(at: validHome.appendingPathComponent(relative))
+        }
+
+        let unknownPackage = ".t3/caches/npm/%40openai%2Fother/_cacache"
+        try createAllocatedFile(
+            at: validHome.appendingPathComponent(unknownPackage)
+                .appendingPathComponent(blob)
+        )
+        let excludedPaths = adjacentDirectories + [unknownPackage]
+
+        let validPath = validCache.standardizedFileURL.path
+        let items = scannedItems(in: validHome)
+        let item = try XCTUnwrap(items[validPath])
+        XCTAssertEqual(item.category, "AI Agent")
+        XCTAssertEqual(item.risk, .review)
+        XCTAssertFalse(item.isSelected)
+
+        let known = CacheScanner.knownCacheLocations(home: validHome)
+        let knownItem = try XCTUnwrap(known.first { $0.url.standardizedFileURL.path == validPath })
+        XCTAssertEqual(knownItem.category, "AI Agent")
+        XCTAssertEqual(knownItem.risk, .review)
+        let context = DeletionContext(whitelistedPaths: [], projectRoots: [], home: validHome, allowedPaths: [validCache])
+        XCTAssertNoThrow(try DeletionValidator.validate(item: item, context: context))
+        try fileManager.removeItem(at: validCache.appendingPathComponent(blob))
+        XCTAssertThrowsError(try DeletionValidator.validate(item: item, context: context))
+
+        for relative in [".t3", ".t3/caches", ".t3/caches/npm", ".t3/caches/npm/%40openai%2Fcodex"] {
+            let path = validHome.appendingPathComponent(relative).standardizedFileURL.path
+            XCTAssertNil(items[path], "父目录不能覆盖 \(relative)")
+            XCTAssertFalse(known.contains { $0.url.standardizedFileURL.path == path }, relative)
+        }
+        for relative in excludedPaths {
+            let path = validHome.appendingPathComponent(relative).standardizedFileURL.path
+            XCTAssertNil(items[path], relative)
+            XCTAssertFalse(known.contains { $0.url.standardizedFileURL.path == path }, relative)
+        }
+
+        let missingLayoutHome = try makeHome()
+        try createAllocatedCache(at: missingLayoutHome.appendingPathComponent(relativeCache))
+
+        let emptyPayloadHome = try makeHome()
+        let emptyPayloadCache = emptyPayloadHome.appendingPathComponent(relativeCache)
+        try createAllocatedCache(at: emptyPayloadCache)
+        try fileManager.createDirectory(
+            at: emptyPayloadCache.appendingPathComponent(blob).deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data().write(to: emptyPayloadCache.appendingPathComponent(blob))
+
+        let symlinkHome = try makeHome()
+        let symlinkCache = symlinkHome.appendingPathComponent(relativeCache)
+        let symlinkTarget = symlinkHome.appendingPathComponent("fixtures/valid-npm-cache")
+        try createAllocatedFile(at: symlinkTarget.appendingPathComponent(blob))
+        try fileManager.createDirectory(at: symlinkCache.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.createSymbolicLink(at: symlinkCache, withDestinationURL: symlinkTarget)
+
+        for (name, home) in [
+            ("缺少结构", missingLayoutHome),
+            ("空内容文件", emptyPayloadHome),
+            ("符号链接", symlinkHome)
+        ] {
+            let path = home.appendingPathComponent(relativeCache).standardizedFileURL.path
+            let parent = home.appendingPathComponent(".t3/caches/npm/%40openai%2Fcodex")
+                .standardizedFileURL.path
+            let caseItems = scannedItems(in: home)
+            let caseKnown = CacheScanner.knownCacheLocations(home: home)
+            XCTAssertNil(caseItems[path], name)
+            XCTAssertFalse(caseKnown.contains { $0.url.standardizedFileURL.path == path }, name)
+            XCTAssertNil(caseItems[parent], name)
+            XCTAssertFalse(caseKnown.contains { $0.url.standardizedFileURL.path == parent }, name)
+        }
+    }
+
+    func testDSHDeepSeekHarnessUpgradeBackupIsManualAndScoped() throws {
+        var homes: [URL] = []
+        defer { for home in homes { try? fileManager.removeItem(at: home) } }
+
+        func makeHome() throws -> URL {
+            let home = try temporaryDirectory()
+            homes.append(home)
+            return home
+        }
+
+        let relativeApp = ".dsh/upgrade-backups/DeepSeek Harness-0.3.0-rc.5.app"
+        let validHome = try makeHome()
+        let validApp = validHome.appendingPathComponent(relativeApp)
+        try createAllocatedFile(at: validApp.appendingPathComponent("Contents/Info.plist"))
+
+        let otherApps = [".dsh/upgrade-backups/AnotherApp-1.0.app"]
+        for relative in otherApps {
+            try createAllocatedFile(
+                at: validHome.appendingPathComponent(relative).appendingPathComponent("Contents/Info.plist")
+            )
+        }
+        let stateDirectories = [".dsh/state", ".dsh/sessions", ".dsh/logs"]
+        for relative in stateDirectories {
+            try createAllocatedCache(at: validHome.appendingPathComponent(relative))
+        }
+
+        let validPath = validApp.standardizedFileURL.path
+        let items = scannedItems(in: validHome)
+        let item = try XCTUnwrap(items[validPath])
+        XCTAssertEqual(item.risk, .manual)
+        XCTAssertFalse(item.isSelected)
+
+        let known = CacheScanner.knownCacheLocations(home: validHome)
+        let knownItem = try XCTUnwrap(known.first { $0.url.standardizedFileURL.path == validPath })
+        XCTAssertEqual(knownItem.risk, .manual)
+
+        for relative in [".dsh", ".dsh/upgrade-backups"] {
+            let path = validHome.appendingPathComponent(relative).standardizedFileURL.path
+            XCTAssertNil(items[path], "父目录不能覆盖 \(relative)")
+            XCTAssertFalse(known.contains { $0.url.standardizedFileURL.path == path }, relative)
+        }
+        for relative in otherApps + stateDirectories {
+            let path = validHome.appendingPathComponent(relative).standardizedFileURL.path
+            XCTAssertNil(items[path], relative)
+            XCTAssertFalse(known.contains { $0.url.standardizedFileURL.path == path }, relative)
+        }
+
+        let missingInfoHome = try makeHome()
+        let missingInfoApp = missingInfoHome.appendingPathComponent(relativeApp)
+        try createAllocatedFile(at: missingInfoApp.appendingPathComponent("Contents/Resources/payload.bin"))
+
+        let linkedInfoHome = try makeHome()
+        let linkedInfoApp = linkedInfoHome.appendingPathComponent(relativeApp)
+        try createAllocatedFile(at: linkedInfoApp.appendingPathComponent("Contents/Resources/payload.bin"))
+        let infoTarget = linkedInfoHome.appendingPathComponent("fixtures/Info.plist")
+        try createAllocatedFile(at: infoTarget)
+        try fileManager.createSymbolicLink(
+            at: linkedInfoApp.appendingPathComponent("Contents/Info.plist"),
+            withDestinationURL: infoTarget
+        )
+
+        for (name, home) in [("缺少 Info.plist", missingInfoHome), ("Info.plist 符号链接", linkedInfoHome)] {
+            let path = home.appendingPathComponent(relativeApp).standardizedFileURL.path
+            let caseItems = scannedItems(in: home)
+            let caseKnown = CacheScanner.knownCacheLocations(home: home)
+            XCTAssertNil(caseItems[path], name)
+            XCTAssertFalse(caseKnown.contains { $0.url.standardizedFileURL.path == path }, name)
+        }
+    }
+
     func testVideoFrameOutputRequiresBuildEvidenceAndContainsOnlyFrames() throws {
         let project = try temporaryDirectory()
         defer { try? fileManager.removeItem(at: project) }
@@ -1489,6 +1656,84 @@ final class ScannerCoverageTests: XCTestCase {
         XCTAssertFalse(TemporaryWorkspace.artifacts(in: workspace).contains {
             $0.standardizedFileURL.path == fixture.path
         })
+    }
+
+    func testBuildLogCachesRequirePrivateWorkspaceAndPreserveReleaseEvidence() throws {
+        let home = try temporaryDirectory().resolvingSymlinksInPath()
+        defer { try? fileManager.removeItem(at: home) }
+        let workspace = home.appendingPathComponent("Library/Logs/App-build42-20261226-070314-a1B2c3")
+        try fileManager.createDirectory(at: workspace, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        let dd = workspace.appendingPathComponent("DerivedData-lifetime")
+        let modules = dd.appendingPathComponent("ModuleCache.noindex")
+        let intermediate = dd.appendingPathComponent("Build/Intermediates.noindex")
+        for path in [modules, intermediate, dd.appendingPathComponent("Build/Products/Release"),
+                     dd.appendingPathComponent("Build/Archives/App.xcarchive"), dd.appendingPathComponent("Logs/Test")] {
+            try createAllocatedCache(at: path)
+        }
+        XCTAssertTrue(TemporaryWorkspace.buildLogCaches(in: workspace).isEmpty)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["WorkspacePath": "/example/App.xcodeproj"], format: .xml, options: 0
+        ).write(to: dd.appendingPathComponent("info.plist"))
+        let report = CacheScanner.scan(projectRoots: [], deepScan: true, home: home, includeSystemCaches: false,
+                                       simulatorRuntimeLister: EmptySimulatorRuntimeListing(), progress: { _ in }, environment: [:])
+        let items = report.items.filter { PathWhitelist.contains($0.path, in: [workspace]) }
+        XCTAssertEqual(Set(items.map(\.path.path)), [modules.path, intermediate.path])
+        XCTAssertTrue(items.allSatisfy { $0.kind == .temporaryArtifact && !$0.isSelected && $0.risk == .review })
+        let idle = TemporaryTestProcess(path: "/System")
+        XCTAssertNoThrow(try TemporaryWorkspace.validateArtifact(modules, home: home, processRunner: idle, xcodeActivity: { .idle }))
+        XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(
+            intermediate, home: home, processRunner: TemporaryTestProcess(path: dd.path), xcodeActivity: { .idle }
+        ))
+        XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(modules, home: home, processRunner: idle, xcodeActivity: { .unknown }))
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: workspace.path)
+        XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(modules, home: home, processRunner: idle, xcodeActivity: { .idle }))
+    }
+
+    func testSystemTemporaryAliasRecognizesCacheAndBlocksEitherOpenPath() throws {
+        let name = "DevSweep-DD-\(UUID().uuidString)"
+        let workspace = TemporaryWorkspace.systemRoot.appendingPathComponent(name)
+        try fileManager.createDirectory(at: workspace, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+        defer { try? fileManager.removeItem(at: workspace) }
+        let modules = workspace.appendingPathComponent("ModuleCache.noindex")
+        try createAllocatedCache(at: modules)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["WorkspacePath": "/example/App.xcodeproj"], format: .xml, options: 0
+        ).write(to: workspace.appendingPathComponent("info.plist"))
+        let link = workspace.appendingPathComponent("Index.noindex")
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: modules)
+        XCTAssertEqual(TemporaryWorkspace.standaloneXcodeArtifacts(at: workspace).map(\.path.standardizedFileURL.path), [modules.standardizedFileURL.path])
+        let item = CacheItem(category: "测试产物", name: "Modules", path: modules.standardizedFileURL,
+                             size: 1_100_000, risk: .review, kind: .temporaryArtifact)
+        let context = DeletionContext(whitelistedPaths: [], projectRoots: [], allowedPaths: [modules])
+        XCTAssertNoThrow(try DeletionValidator.validate(item: item, context: context))
+        XCTAssertNoThrow(try TemporaryWorkspace.validateArtifact(
+            item.path, processRunner: TemporaryTestProcess(path: "/System"), xcodeActivity: { .idle }
+        ))
+        for prefix in ["/tmp", "/private/tmp"] {
+            let busy = TemporaryTestProcess(path: "\(prefix)/\(name)/Build/log")
+            XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(
+                item.path, processRunner: busy, xcodeActivity: { .idle }
+            )) { XCTAssertEqual($0 as? TemporaryWorkspaceCleanupError, .inUse) }
+        }
+    }
+
+    func testAcceptanceWorkspaceIsOnlyReportedReadOnly() throws {
+        let root = try temporaryDirectory().resolvingSymlinksInPath()
+        defer { try? fileManager.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("example-accept.a1B2c3")
+        try fileManager.createDirectory(at: workspace, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+        try createAllocatedCache(at: workspace.appendingPathComponent("release2/dmg-stage"))
+        XCTAssertFalse(TemporaryWorkspace.isAcceptanceWorkspace(workspace))
+        try createAllocatedCache(at: workspace.appendingPathComponent("upstream/.git"))
+        var collector = ScanCollector()
+        let items = CacheScanner.temporaryWorkspaceItems(at: root, collector: &collector, progress: { _ in })
+        XCTAssertEqual(items.map(\.path.path), [workspace.path])
+        XCTAssertEqual(items.first?.kind, .temporaryWorkspace)
+        XCTAssertEqual(items.first?.risk, .manual)
+        XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(workspace, within: root))
     }
 
     func testStandaloneXcodeArtifactsProtectReleaseArchivesAndActiveTests() throws {
@@ -1710,6 +1955,17 @@ final class ScannerCoverageTests: XCTestCase {
             let url = home.appendingPathComponent(path).standardizedFileURL
             XCTAssertEqual(byPath[url.path]?.isSelected, false, "\(path) 不应默认勾选")
         }
+    }
+
+    private func scannedItems(in home: URL) -> [String: CacheItem] {
+        let report = CacheScanner.scan(
+            projectRoots: [], deepScan: false, home: home, includeSystemCaches: false,
+            simulatorRuntimeLister: EmptySimulatorRuntimeListing(),
+            progress: { _ in }, environment: [:]
+        )
+        return Dictionary(uniqueKeysWithValues: report.items.map {
+            ($0.path.standardizedFileURL.path, $0)
+        })
     }
 
     private func createAllocatedCache(at directory: URL) throws {

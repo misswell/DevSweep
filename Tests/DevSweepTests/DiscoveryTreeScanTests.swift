@@ -185,6 +185,28 @@ final class DiscoveryTreeScanTests: XCTestCase {
         XCTAssertEqual(report.totalAllocatedBytes, snapshot.records[snapshot.rootIndex].allocatedBytes)
     }
 
+    func testCacheIndexKeepsExactRulePriorityAndNearestAncestor() throws {
+        let root = URL(fileURLWithPath: "/Users/DevSweepFixture-\(UUID().uuidString)", isDirectory: true)
+        func rule(_ path: String, _ name: String, _ risk: RiskLevel) -> KnownCacheLocation {
+            KnownCacheLocation(url: root.appendingPathComponent(path), category: "应用缓存",
+                               name: name, risk: risk, note: name)
+        }
+        let classifier = DiscoveryClassifier(knownCacheLocations: [
+            rule("app", "parent", .review), rule("app/cache", "nested", .manual),
+            rule("app/cache", "duplicate", .safe)
+        ])
+        let exact = classifier.classify(url: root.appendingPathComponent("app/cache"), isDirectory: true)
+        XCTAssertEqual(exact.classification, .knownCache)
+        XCTAssertNil(exact.cleanupCandidate)
+        let leaf = root.appendingPathComponent("app/cache/sub/file")
+        let result = classifier.classify(url: leaf, isDirectory: false)
+        XCTAssertTrue(result.evidence.contains { $0.contains("nested") })
+        XCTAssertNil(result.cleanupCandidate)
+        XCTAssertEqual(classifier.classifyShallow(path: leaf.path, name: "file", isDirectory: false), .knownCache)
+        let sibling = root.appendingPathComponent("application/file")
+        XCTAssertEqual(classifier.classifyShallow(path: sibling.path, name: "file", isDirectory: false), .unknown)
+    }
+
     func testShallowClassificationMatchesFullClassificationForCommonPaths() throws {
         let home = fileManager.homeDirectoryForCurrentUser
         let classifier = DiscoveryClassifier(knownCacheLocations: [])

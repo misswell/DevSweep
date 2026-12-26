@@ -433,9 +433,10 @@ final class QuickCleanRefreshTests: XCTestCase {
             makeDirectoryItem(cache, name: "pkg"),
             makeSimulatorItem(device, udid: udid)
         ]).added, 2)
+        // 目录快照先发布，后台线程可能尚未进入 devices()。等两个前提都满足再触发第二轮。
         XCTAssertTrue(waitUntil {
             store.quickCleanRows.contains { $0.entry.displayName == "pkg" && $0.snapshot != nil }
-                && store.isRefreshingQuickClean
+                && store.isRefreshingQuickClean && inspector.calls > 0
         })
         XCTAssertEqual(inspector.calls, 1, "前提：第一轮已经进入模拟器查询")
 

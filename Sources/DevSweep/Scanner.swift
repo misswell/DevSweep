@@ -230,6 +230,21 @@ struct CacheScanner {
             )
         }
 
+        if deepScan {
+            items += runnerCargoItems(home: home, roots: roots, collector: &collector, progress: progress)
+            let logs = home.appendingPathComponent("Library/Logs")
+            if DependencyFile.hasUnredirectedPath(logs) {
+                let caches = childDirectories(at: logs, collector: &collector, progress: progress)
+                    .flatMap(TemporaryWorkspace.buildLogCaches)
+                let sizes = StorageMeasurementService.measure(caches.map(\.path))
+                items += caches.compactMap { cache in
+                    makeItem(category: "测试产物", name: cache.name, path: cache.path,
+                             risk: .review, note: cache.note, collector: &collector, progress: progress,
+                             kind: .temporaryArtifact, measurement: sizes[cache.path.standardizedFileURL.path])
+                }
+            }
+        }
+
         if deepScan, includeSystemCaches,
            home.standardizedFileURL == fileManager.homeDirectoryForCurrentUser.standardizedFileURL {
             items += temporaryWorkspaceItems(
@@ -763,9 +778,10 @@ struct CacheScanner {
                               checkedPaths: collector.checkedPaths, skippedPaths: collector.skippedPaths,
                               permissionFailures: collector.permissionFailures))
         let directories = childDirectories(at: root, collector: &collector, progress: progress)
-        let workspaces = directories.filter(TemporaryWorkspace.isDeveloperWorkspace)
-        let xcodeArtifacts = directories.flatMap(TemporaryWorkspace.standaloneXcodeArtifacts)
-        let artifacts = workspaces.map { TemporaryWorkspace.artifacts(in: $0) }
+        let acceptance = Set(directories.filter(TemporaryWorkspace.isAcceptanceWorkspace))
+        let workspaces = directories.filter { acceptance.contains($0) || TemporaryWorkspace.isDeveloperWorkspace($0) }
+        let xcodeArtifacts = directories.filter { !acceptance.contains($0) }.flatMap(TemporaryWorkspace.standaloneXcodeArtifacts)
+        let artifacts = workspaces.map { acceptance.contains($0) ? [] : TemporaryWorkspace.artifacts(in: $0) }
         // A benchmark workspace can contain millions of files. Share one bounded
         // measurement across the batch and keep the read-only rows if it times out.
         let measuredPaths = artifacts.flatMap { $0 } + workspaces + xcodeArtifacts.map(\.path)
@@ -1067,6 +1083,35 @@ struct CacheScanner {
         "DawnWebGPUCache", "ShaderCache"
     ]
 
+    static func t3CodexCache(home: URL) -> URL {
+        home.appendingPathComponent(".t3/caches/npm/%40openai%2Fcodex/_cacache")
+    }
+
+    static func hasNpmContent(in cache: URL) -> Bool {
+        let root = cache.appendingPathComponent("content-v2/sha512")
+        guard DependencyFile.hasUnredirectedPath(root), DependencyFile.isDirectory(root),
+              let entries = fileManager.enumerator(at: root, includingPropertiesForKeys: [
+                .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey
+              ]) else { return false }
+        // npm shards content under two hexadecimal directories. Bound the probe
+        // even for a damaged cache and never descend into arbitrary directories.
+        for _ in 0..<128 {
+            guard let entry = entries.nextObject() as? URL else { break }
+            let depth = entries.level
+            let name = entry.lastPathComponent
+            if depth < 3, name.count == 2, name.allSatisfy(\.isHexDigit), DependencyFile.isDirectory(entry) {
+                continue
+            }
+            entries.skipDescendants()
+            if depth == 3, name.count == 124, name.allSatisfy(\.isHexDigit),
+               DependencyFile.isRegular(entry), DependencyFile.hasUnredirectedPath(entry),
+               let size = try? entry.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func scopedStorageLocations(
         home: URL,
         collector: inout ScanCollector,
@@ -1116,6 +1161,28 @@ struct CacheScanner {
             addCaches(["WeappApplication", "WeappCompileCache", "requireCache"],
                       in: profile.appendingPathComponent("WeappCache"), app: "微信开发者工具",
                       note: "预览或编译生成的缓存；退出开发者工具后清理，下次预览可能需要重新编译")
+        }
+
+        // T3 stores npm downloads next to logs and agent state. Only the
+        // observed Codex package's content-addressed cache is disposable.
+        let npm = t3CodexCache(home: home)
+        if hasNpmContent(in: npm) {
+            locations.append(KnownCacheLocation(
+                url: npm, category: "AI Agent", name: "T3 Code · Codex 下载缓存", risk: .review,
+                note: "退出 T3 Code 后再清理。下次安装 Codex 可能需要重新下载 npm 包。"
+            ))
+        }
+
+        for backup in directories(home.appendingPathComponent(".dsh/upgrade-backups")) {
+            let plist = backup.appendingPathComponent("Contents/Info.plist")
+            guard backup.lastPathComponent.range(
+                of: #"\ADeepSeek Harness-[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\.app\z"#,
+                options: .regularExpression
+            ) != nil, DependencyFile.hasUnredirectedPath(plist), DependencyFile.isRegular(plist) else { continue }
+            locations.append(KnownCacheLocation(
+                url: backup, category: "AI Agent", name: "升级备份 · \(backup.lastPathComponent)", risk: .manual,
+                note: "旧版应用可用于回滚。请确认新版能正常使用且无需回滚后再手动处理。"
+            ))
         }
 
         let lima = home.appendingPathComponent(".colima/_lima")
@@ -2067,6 +2134,47 @@ struct CacheScanner {
         return annotateProjectArtifacts(items, within: root)
     }
 
+    // Discover only intermediate Cargo artifacts in conventional runner checkouts.
+    // Adding _work as a general project root would also expose tools and release staging.
+    private static func runnerCargoItems(
+        home: URL, roots: [URL], collector: inout ScanCollector, progress: @escaping (ScanProgress) -> Void
+    ) -> [CacheItem] {
+        let work = RunnerCargoCache.workRoot(home: home)
+        guard DependencyFile.hasUnredirectedPath(work),
+              DependencyFile.isRegular(work.deletingLastPathComponent().appendingPathComponent(".runner"))
+        else { return [] }
+        var items: [CacheItem] = []
+        for outer in childDirectories(at: work, collector: &collector, progress: progress) {
+            let repo = outer.appendingPathComponent(outer.lastPathComponent)
+            let target = repo.appendingPathComponent("target")
+            guard !PathWhitelist.contains(repo, in: roots), RunnerCargoCache.isCheckout(repo) else { continue }
+            let triples = childDirectories(at: target, collector: &collector, progress: progress)
+                .filter { RunnerCargoCache.isTriple($0.lastPathComponent) }
+            let profiles = ([target] + triples).flatMap { base in
+                ["debug", "release"].map { base.appendingPathComponent($0) }
+            }.filter(RunnerCargoCache.isProfile)
+            let paths = profiles.flatMap { profile in
+                RunnerCargoCache.leaves.map { profile.appendingPathComponent($0) }
+            }.filter { DependencyFile.isDirectory($0) && DependencyFile.hasUnredirectedPath($0) }
+            guard !paths.isEmpty else { continue }
+            let sizes = StorageMeasurementService.measure(paths)
+            let idle = (profiles + triples + [target]).allSatisfy { RunnerCargoCache.locksAvailable(in: $0) }
+            let artifacts = paths.compactMap { path -> CacheItem? in
+                let relative = path.pathComponents.dropFirst(target.pathComponents.count).joined(separator: "/")
+                return makeItem(
+                    category: "Rust / Tauri 项目", name: "GitHub Actions · \(repo.lastPathComponent) · \(relative)",
+                    path: path, risk: idle ? .review : .manual,
+                    note: idle ? "自托管 Runner 的 Cargo 中间文件。请确认 CI 任务已结束，下次构建会重新编译。"
+                               : "构建锁被占用或无法确认状态，请在任务结束后重新扫描。",
+                    collector: &collector, progress: progress, isSelected: false,
+                    measurement: sizes[path.standardizedFileURL.path]
+                )
+            }
+            items += annotateProjectArtifacts(artifacts, within: repo)
+        }
+        return items
+    }
+
     private static func annotateProjectArtifacts(_ items: [CacheItem], within scanRoot: URL) -> [CacheItem] {
         var gitIndexes: [URL: GitCacheProtection] = [:]
         return items.map { candidate in
@@ -2311,7 +2419,7 @@ struct CacheScanner {
         return sawLockFile ? state : .unknown
     }
 
-    private static let cargoLockNames = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+    static let cargoLockNames = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
 
     static func cargoLockPaths(forArtifact path: URL) -> [URL] {
         guard let lock = cargoProfileLockPath(forArtifact: path) else { return [] }
@@ -2327,8 +2435,8 @@ struct CacheScanner {
     }
 
     /// 返回 true 表示已有进程持有该文件的 flock（cargo 正在构建）。
-    fileprivate static func cargoLockIsHeld(_ lock: URL) -> Bool? {
-        let descriptor = open(lock.path, O_RDONLY)
+    static func cargoLockIsHeld(_ lock: URL) -> Bool? {
+        let descriptor = open(lock.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
         guard descriptor >= 0 else { return nil }
         defer { close(descriptor) }
 
@@ -3170,7 +3278,8 @@ struct CacheCleaner {
                     try trashExecutor.trash(item.path)
                 case .temporaryArtifact:
                     try TemporaryWorkspace.validateArtifact(
-                        item.path, within: temporaryWorkspaceRoot, processRunner: temporaryWorkspaceProcessRunner
+                        item.path, within: temporaryWorkspaceRoot, home: context.home,
+                        processRunner: temporaryWorkspaceProcessRunner
                     )
                     try DeletionValidator.validate(item: item, context: context)
                     try trashExecutor.trash(item.path)

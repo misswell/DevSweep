@@ -283,6 +283,11 @@ struct DeletionValidator {
             throw DeletionValidationError.unsupportedTarget
         }
         if (item.kind == .trash || item.kind == .temporaryArtifact), repository == nil {
+            if standardized.path == CacheScanner.t3CodexCache(home: context.home).path,
+               !CacheScanner.hasNpmContent(in: standardized) {
+                throw DeletionValidationError.unsupportedTarget
+            }
+            try RunnerCargoCache.validate(standardized, home: context.home)
             try validateGitTracking(at: standardized)
         }
     }

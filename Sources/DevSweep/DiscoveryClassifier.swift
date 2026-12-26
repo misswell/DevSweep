@@ -6,12 +6,8 @@ struct DiscoveryClassifier {
     let knownCacheLocations: [KnownCacheLocation]
     let home: URL
     let fileManager: FileManager
-    /// 规范化后的缓存根路径，按长度降序；热路径上只做字符串比较，
-    /// 不再对每个节点重复解析 `standardizedFileURL`。
-    private let knownCachePaths: [(path: String, location: KnownCacheLocation)]
-    private let knownCachePathSet: Set<String>
-    private let knownCachePrefixes: [String]
-    private let homePath: String
+    private let cacheByPath: [String: KnownCacheLocation]
+    private let managedRoots: [String]
     private let homeCacheRoots: [String]
 
     init(
@@ -22,12 +18,12 @@ struct DiscoveryClassifier {
         self.knownCacheLocations = knownCacheLocations
         self.home = home
         self.fileManager = fileManager
-        self.homePath = home.standardizedFileURL.path
-        self.knownCachePaths = knownCacheLocations
-            .map { ($0.url.standardizedFileURL.path, $0) }
-            .sorted { $0.0.count > $1.0.count }
-        self.knownCachePathSet = Set(knownCachePaths.map(\.path))
-        self.knownCachePrefixes = knownCachePaths.map { $0.path + "/" }
+        let homePath = home.standardizedFileURL.path
+        self.cacheByPath = Dictionary(
+            knownCacheLocations.map { ($0.url.standardizedFileURL.path, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        self.managedRoots = [home.path + "/Library/Developer/CoreSimulator", home.path + "/Library/Developer/XCTestDevices"]
         self.homeCacheRoots = [homePath + "/Library/Caches", homePath + "/.cache"]
     }
 
@@ -99,7 +95,7 @@ struct DiscoveryClassifier {
     /// 布局需要给上万个图块着色，这里必须是纯字符串运算。
     func classifyShallow(path: String, name: String, isDirectory: Bool) -> DiscoveryClassification {
         if isSystemManagedPath(path) { return .systemManaged }
-        if knownCachePathSet.contains(path) { return .knownCache }
+        if cacheByPath[path] != nil { return .knownCache }
         if isDirectory {
             if path.contains("/.ollama/models")
                 || path.contains("/lmstudio/models")
@@ -116,7 +112,7 @@ struct DiscoveryClassifier {
                 return .developmentEnvironment
             }
         }
-        if knownCachePrefixes.contains(where: { path.hasPrefix($0) }) { return .knownCache }
+        if nearestCacheAncestor(of: path) != nil { return .knownCache }
         if homeCacheRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
             return .knownCache
         }
@@ -135,10 +131,6 @@ struct DiscoveryClassifier {
         if Self.systemManagedPrefixes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
             return true
         }
-        let managedRoots = [
-            home.path + "/Library/Developer/CoreSimulator",
-            home.path + "/Library/Developer/XCTestDevices"
-        ]
         return managedRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
     }
 
@@ -147,10 +139,6 @@ struct DiscoveryClassifier {
         if Self.systemManagedPrefixes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
             return "系统或全局安装位置，需要系统管理工具处理"
         }
-        let managedRoots = [
-            home.path + "/Library/Developer/CoreSimulator",
-            home.path + "/Library/Developer/XCTestDevices"
-        ]
         if managedRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
             return "由 Xcode / CoreSimulator 管理的设备目录，只能通过官方工具操作"
         }
@@ -158,16 +146,23 @@ struct DiscoveryClassifier {
     }
 
     private func exactKnownCache(for url: URL) -> KnownCacheLocation? {
-        let path = url.standardizedFileURL.path
-        return knownCacheLocations.first { $0.url.standardizedFileURL.path == path }
+        cacheByPath[url.standardizedFileURL.path]
+    }
+
+    // Look up only complete ancestor components, deepest first. A dense treemap
+    // can have 20,000 tiles, each of which used to scan every known cache rule.
+    private func nearestCacheAncestor(of path: String) -> KnownCacheLocation? {
+        var prefix = path[...]
+        while let slash = prefix.lastIndex(of: "/"), slash != prefix.startIndex {
+            prefix = prefix[..<slash]
+            if let location = cacheByPath[String(prefix)] { return location }
+        }
+        return nil
     }
 
     private func knownCacheAncestorEvidence(for url: URL) -> String? {
         let path = url.standardizedFileURL.path
-        let sorted = knownCacheLocations.sorted { $0.url.path.count > $1.url.path.count }
-        if let location = sorted.first(where: {
-            path.hasPrefix($0.url.standardizedFileURL.path + "/")
-        }) {
+        if let location = nearestCacheAncestor(of: path) {
             return "位于内置缓存「\(location.name)」内（\(location.category)）"
         }
 

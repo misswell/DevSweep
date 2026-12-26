@@ -17,6 +17,21 @@ enum TemporaryWorkspace {
     }
 
     static func standaloneXcodeArtifacts(at directory: URL) -> [XcodeArtifact] {
+        xcodeArtifacts(at: directory, cachesOnly: false)
+    }
+
+    // Build scripts can keep DerivedData alongside release evidence in Library/Logs.
+    // Only inspect private, timestamped build directories one level below Logs.
+    static func buildLogCaches(in workspace: URL) -> [XcodeArtifact] {
+        guard workspace.lastPathComponent.range(
+            of: #"\A.+-build[0-9]+-[0-9]{8}-[0-9]{6}-[A-Za-z0-9]{6,12}\z"#, options: .regularExpression
+        ) != nil, isPrivateWorkspace(workspace) else { return [] }
+        return children(of: workspace).filter {
+            $0.lastPathComponent.range(of: #"\ADerivedData(?:-[A-Za-z0-9_]+)?\z"#, options: .regularExpression) != nil
+        }.flatMap { xcodeArtifacts(at: $0, cachesOnly: true) }
+    }
+
+    private static func xcodeArtifacts(at directory: URL, cachesOnly: Bool) -> [XcodeArtifact] {
         guard isOwnedDirectory(directory, onVolumeOf: directory.deletingLastPathComponent()) else { return [] }
         if directory.pathExtension.lowercased() == "xcresult" {
             return testResult(at: directory).map { [$0] } ?? []
@@ -26,7 +41,9 @@ enum TemporaryWorkspace {
               ["xcodeproj", "xcworkspace"].contains(URL(fileURLWithPath: workspace).pathExtension.lowercased())
         else { return [] }
 
-        let label = directory.lastPathComponent
+        let label = cachesOnly
+            ? "\(directory.deletingLastPathComponent().lastPathComponent) · \(directory.lastPathComponent)"
+            : directory.lastPathComponent
         let caches = children(of: directory).filter {
             standaloneCacheNames.contains($0.lastPathComponent) && isOwnedDirectory($0, onVolumeOf: directory)
         }
@@ -37,6 +54,7 @@ enum TemporaryWorkspace {
             XcodeArtifact(path: cache, name: "\(label) · \(cache.lastPathComponent)",
                           note: "自定义 DerivedData 的缓存或编译中间文件，Xcode 可重新生成")
         }
+        if cachesOnly { return artifacts }
         let products = build.appendingPathComponent("Products")
         for configuration in children(of: products) where isOwnedDirectory(configuration, onVolumeOf: directory) {
             let name = configuration.lastPathComponent
@@ -91,13 +109,28 @@ enum TemporaryWorkspace {
         return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
     }
 
+    private static func isPrivateWorkspace(_ workspace: URL) -> Bool {
+        guard isOwnedDirectory(workspace, onVolumeOf: workspace.deletingLastPathComponent()),
+              let attributes = try? fileManager.attributesOfItem(atPath: workspace.path),
+              let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue else { return false }
+        return permissions & 0o077 == 0
+    }
+
+    static func isAcceptanceWorkspace(_ workspace: URL) -> Bool {
+        guard workspace.lastPathComponent.range(of: #"-accept\.[0-9a-zA-Z]{6,12}\z"#, options: .regularExpression) != nil,
+              isPrivateWorkspace(workspace),
+              isOwnedDirectory(workspace.appendingPathComponent("upstream/.git"), onVolumeOf: workspace)
+        else { return false }
+        return children(of: workspace).contains {
+            $0.lastPathComponent.range(of: #"\Arelease[0-9]+\z"#, options: .regularExpression) != nil
+                && isOwnedDirectory($0.appendingPathComponent("dmg-stage"), onVolumeOf: workspace)
+        }
+    }
+
     static func isDeveloperWorkspace(_ workspace: URL) -> Bool {
         guard !workspace.lastPathComponent.hasPrefix("."),
               workspace.lastPathComponent.range(of: #"\.[0-9a-zA-Z]{6,12}$"#, options: .regularExpression) != nil,
-              isOwnedDirectory(workspace, onVolumeOf: workspace.deletingLastPathComponent()),
-              let attributes = try? fileManager.attributesOfItem(atPath: workspace.path),
-              let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue,
-              permissions & 0o077 == 0
+              isPrivateWorkspace(workspace)
         else { return false }
 
         let entries = children(of: workspace)
@@ -142,7 +175,7 @@ enum TemporaryWorkspace {
                 return caches
             }
             if (name.hasPrefix("bench-") || name.hasPrefix("perf-")),
-               benchmarks.contains(entry.standardizedFileURL.path),
+               benchmarks.contains(systemTemporaryPath(entry.standardizedFileURL.path)),
                isBenchmarkFixture(entry) {
                 return [entry]
             }
@@ -153,19 +186,23 @@ enum TemporaryWorkspace {
     static func validateArtifact(
         _ path: URL,
         within root: URL = systemRoot,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
         processRunner: ProcessRunning = ProcessRunner.shared,
         xcodeActivity: () -> XcodeActivity = { XcodeActivityInspector.runningActivity(runner: ProcessRunner.shared) }
     ) throws {
         let standardized = path.standardizedFileURL
-        let root = root.standardizedFileURL
+        let logs = home.appendingPathComponent("Library/Logs").standardizedFileURL
+        let inLogs = PathWhitelist.contains(standardized, in: [logs])
+        let root = inLogs ? logs : root.standardizedFileURL
         let relative = standardized.pathComponents.dropFirst(root.pathComponents.count)
         guard PathWhitelist.contains(standardized, in: [root]), let name = relative.first else {
             throw DeletionValidationError.unsupportedTarget
         }
         let workspace = root.appendingPathComponent(name)
-        let originalArtifact = isDeveloperWorkspace(workspace)
+        guard inLogs || !isAcceptanceWorkspace(workspace) else { throw DeletionValidationError.unsupportedTarget }
+        let originalArtifact = !inLogs && isDeveloperWorkspace(workspace)
             && artifacts(in: workspace).contains { $0.standardizedFileURL.path == standardized.path }
-        let xcodeArtifact = !originalArtifact && standaloneXcodeArtifacts(at: workspace)
+        let xcodeArtifact = !originalArtifact && (inLogs ? buildLogCaches(in: workspace) : standaloneXcodeArtifacts(at: workspace))
             .contains { $0.path.standardizedFileURL.path == standardized.path }
         guard originalArtifact || xcodeArtifact
         else { throw DeletionValidationError.unsupportedTarget }
@@ -191,7 +228,7 @@ enum TemporaryWorkspace {
         let fields = output.split(separator: "\0").map { $0.drop(while: { $0 == "\n" }) }
         guard fields.contains(where: { $0.first == "p" }), fields.contains(where: { $0.first == "n" })
         else { throw TemporaryWorkspaceCleanupError.activityUnavailable }
-        let workspacePath = workspace.path.lowercased()
+        let workspacePath = systemTemporaryPath(workspace.path).lowercased()
         if fields.contains(where: { field in
             guard field.first == "n" else { return false }
             let path = systemTemporaryPath(String(field.dropFirst())).lowercased()
@@ -205,10 +242,24 @@ enum TemporaryWorkspace {
         (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
     }
 
+    private static func parentDevice(_ parent: URL) -> UInt64? {
+        // Foundation can standardize /private/tmp to /tmp. FileIdentity correctly
+        // rejects the latter symlink. Read only this known parent by physical path.
+        guard parent.path == "/tmp" || parent.path == "/private/tmp" else {
+            return FileIdentity.capture(parent)?.device
+        }
+        guard let link = try? fileManager.destinationOfSymbolicLink(atPath: "/tmp"),
+              link == "private/tmp" || link == "/private/tmp",
+              let attributes = try? fileManager.attributesOfItem(atPath: "/private/tmp"),
+              attributes[.type] as? FileAttributeType == .typeDirectory
+        else { return nil }
+        return (attributes[.systemNumber] as? NSNumber)?.uint64Value
+    }
+
     private static func isOwnedDirectory(_ path: URL, onVolumeOf parent: URL) -> Bool {
         guard DependencyFile.hasUnredirectedPath(path),
               let identity = FileIdentity.capture(path), identity.kind == .directory,
-              let parentIdentity = FileIdentity.capture(parent), identity.device == parentIdentity.device,
+              identity.device == parentDevice(parent),
               let attributes = try? fileManager.attributesOfItem(atPath: path.path)
         else { return false }
         return (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid()
