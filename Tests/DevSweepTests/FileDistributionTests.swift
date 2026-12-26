@@ -21,6 +21,29 @@ final class FileDistributionTests: XCTestCase {
         XCTAssertFalse(grouped.isLowerBound)
     }
 
+    func testBoundedGroupingMatchesStableFullSortAcrossBufferTrims() {
+        let nodes = (0..<157).map { index in
+            node(path: "/tmp/group-\(index)/item-\(index % 11)", bytes: Int64(index % 7 + 1),
+                 state: index.isMultiple(of: 9) ? .partial : .complete)
+        }
+        let sorted = nodes.sorted { left, right in
+            if left.measurement.allocatedBytes != right.measurement.allocatedBytes {
+                return left.measurement.allocatedBytes > right.measurement.allocatedBytes
+            }
+            return left.name.localizedStandardCompare(right.name) == .orderedAscending
+        }
+        for limit in [1, 2, 7, 30, 78, 79, 156, 157, 158] {
+            let group = TreemapGrouping.grouped(nodes: nodes, maxVisible: limit)
+            let visible = sorted.count > limit ? limit - 1 : sorted.count
+            XCTAssertEqual(group.items.prefix(visible).map(\.id), sorted.prefix(visible).map(\.id))
+            let tail = sorted.dropFirst(visible)
+            let other = group.items.first(where: \.isOther)
+            XCTAssertEqual(other?.memberCount ?? 0, tail.count)
+            XCTAssertEqual(other?.bytes ?? 0, tail.reduce(Int64(0)) { $0 + $1.measurement.allocatedBytes })
+            XCTAssertEqual(other?.isLowerBound ?? false, tail.contains { $0.measurement.state != .complete })
+        }
+    }
+
     /// 0 B 是可靠的测量结果，不能和「无法统计」混在一起。
     func testGroupingSeparatesEmptyEntriesFromUnmeasurableOnes() {
         let nodes = [

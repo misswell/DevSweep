@@ -87,6 +87,8 @@ final class StorageDiscoveryStore: ObservableObject {
     private let defaults: UserDefaults
     private var activeFlag: DiscoveryCancellationFlag?
     private var scanGeneration = 0
+    // Keep the same dynamic log/cache rules as the scan while navigating its snapshot.
+    private var scanClassifier = DiscoveryClassifier(knownCacheLocations: [])
     private var graphNodesCache: (key: String, nodes: [DiscoveryNode])?
     private var activeRollupFlag: DiscoveryCancellationFlag?
     private var rollupGeneration = 0
@@ -131,7 +133,7 @@ final class StorageDiscoveryStore: ObservableObject {
         if chartRootIndex == snapshot.rootIndex {
             return applyThreshold ? visibleNodes : graphNodes
         }
-        let classifier = DiscoveryClassifier(knownCacheLocations: CacheScanner.knownCacheLocations())
+        let classifier = scanClassifier
         let threshold = applyThreshold ? thresholdBytes : 0
         var nodes: [DiscoveryNode] = []
         for child in snapshot.children(of: chartRootIndex) {
@@ -158,7 +160,7 @@ final class StorageDiscoveryStore: ObservableObject {
         guard let snapshot = treeSnapshot, let index = snapshot.index(ofPath: path) else { return nil }
         return snapshot.discoveryNode(
             at: index,
-            classifier: DiscoveryClassifier(knownCacheLocations: CacheScanner.knownCacheLocations())
+            classifier: scanClassifier
         )
     }
 
@@ -296,9 +298,8 @@ final class StorageDiscoveryStore: ObservableObject {
         checkedCount = 0
 
         let threshold = thresholdBytes
-        let knownLocations = CacheScanner.knownCacheLocations()
-
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let knownLocations = CacheScanner.knownCacheLocations()
             let result = UnknownStorageScanner.scan(
                 directory: directory,
                 thresholdBytes: threshold,
@@ -314,6 +315,7 @@ final class StorageDiscoveryStore: ObservableObject {
             )
             Task { @MainActor [weak self] in
                 guard let self, self.scanGeneration == generation else { return }
+                self.scanClassifier = DiscoveryClassifier(knownCacheLocations: knownLocations)
                 self.report = result
                 self.chartRootIndex = result.treeSnapshot.rootIndex
                 self.chartHistoryBack = []

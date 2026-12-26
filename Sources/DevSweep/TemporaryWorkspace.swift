@@ -217,25 +217,10 @@ enum TemporaryWorkspace {
               !volumes.contains(where: { $0.standardizedFileURL.path.hasPrefix(standardized.path + "/") })
         else { throw DeletionValidationError.unsupportedTarget }
 
-        guard let result = processRunner.run(
-            executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
-            arguments: ["-nP", "-w", "-F0pn", "-a", "-u", String(getuid())],
-            environment: nil, timeout: 15
-        ), !result.timedOut, result.status == 0,
-           let output = String(data: result.stdout, encoding: .utf8)
-        else { throw TemporaryWorkspaceCleanupError.activityUnavailable }
-
-        let fields = output.split(separator: "\0").map { $0.drop(while: { $0 == "\n" }) }
-        guard fields.contains(where: { $0.first == "p" }), fields.contains(where: { $0.first == "n" })
-        else { throw TemporaryWorkspaceCleanupError.activityUnavailable }
-        let workspacePath = systemTemporaryPath(workspace.path).lowercased()
-        if fields.contains(where: { field in
-            guard field.first == "n" else { return false }
-            let path = systemTemporaryPath(String(field.dropFirst())).lowercased()
-            return path == workspacePath || path.hasPrefix(workspacePath + "/")
-        }) {
-            throw TemporaryWorkspaceCleanupError.inUse
+        guard let snapshot = OpenFileSnapshot.capture(using: processRunner) else {
+            throw TemporaryWorkspaceCleanupError.activityUnavailable
         }
+        if snapshot.includes(workspace) { throw TemporaryWorkspaceCleanupError.inUse }
     }
 
     private static func children(of directory: URL) -> [URL] {
@@ -314,5 +299,44 @@ enum TemporaryWorkspaceCleanupError: LocalizedError {
         case .inUse: return "仍有进程使用这个临时工作区，已跳过"
         case .activityUnavailable: return "无法确认临时工作区的进程占用，已跳过"
         }
+    }
+}
+
+/// One current-user lsof query per application cleanup batch. A failed query
+/// must never be interpreted as an empty list of open files.
+struct OpenFileSnapshot {
+    private let paths: [String]
+
+    static func capture(using processRunner: ProcessRunning) -> Self? {
+        guard let result = processRunner.run(
+            executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
+            arguments: ["-nP", "-w", "-F0pn", "-a", "-u", String(getuid())],
+            environment: nil, timeout: 15
+        ), !result.timedOut, result.status == 0,
+           let output = String(data: result.stdout, encoding: .utf8)
+        else { return nil }
+
+        let fields = output.split(separator: "\0").map { $0.drop(while: { $0 == "\n" }) }
+        guard fields.contains(where: { $0.first == "p" }), fields.contains(where: { $0.first == "n" })
+        else { return nil }
+        let paths = fields.compactMap { field -> String? in
+            guard field.hasPrefix("n/") else { return nil }
+            return normalize(String(field.dropFirst()))
+        }
+        return paths.isEmpty ? nil : Self(paths: paths)
+    }
+
+    private static func normalize(_ path: String) -> String {
+        let path = path.lowercased()
+        if path == "/tmp" || path.hasPrefix("/tmp/") || path == "/var" || path.hasPrefix("/var/") {
+            return "/private" + path
+        }
+        return path
+    }
+
+    func includes(_ url: URL) -> Bool {
+        let target = Self.normalize(url.standardizedFileURL.path)
+        let prefix = target + "/"
+        return paths.contains { $0 == target || $0.hasPrefix(prefix) }
     }
 }

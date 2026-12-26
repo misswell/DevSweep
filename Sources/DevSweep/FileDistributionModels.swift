@@ -66,6 +66,7 @@ enum FileTypeCategory: String, CaseIterable, Hashable, Identifiable {
 
     static func classify(url: URL, isDirectory: Bool) -> FileTypeCategory {
         let fileExtension = url.pathExtension.lowercased()
+        if fileExtension.isEmpty { return isDirectory ? .folder : .other }
         if isDirectory {
             if Self.packageExtensions.contains(fileExtension) {
                 return .package
@@ -175,19 +176,26 @@ struct FileTypeSummary: Identifiable, Hashable {
     }
 
     static func direct(nodes: [DiscoveryNode]) -> [FileTypeSummary] {
-        let grouped = Dictionary(grouping: nodes) { node in
-            FileTypeCategory.classify(url: node.path, isDirectory: node.isDirectory)
+        struct Totals {
+            var allocated: Int64 = 0
+            var logical: Int64 = 0
+            var count = 0
+            var incomplete = 0
+
+            mutating func add(_ node: DiscoveryNode) {
+                allocated += node.measurement.allocatedBytes
+                logical += node.logicalBytes ?? 0
+                count += 1
+                if node.measurement.state != .complete { incomplete += 1 }
+            }
         }
-        return grouped.map { category, members in
-            FileTypeSummary(
-                category: category,
-                allocatedBytes: members.reduce(0) { $0 + $1.measurement.allocatedBytes },
-                logicalBytes: members.reduce(0) { $0 + ($1.logicalBytes ?? 0) },
-                itemCount: members.count,
-                lowerBoundCount: members.reduce(0) {
-                    $0 + ($1.measurement.state == .complete ? 0 : 1)
-                }
-            )
+        var totals: [FileTypeCategory: Totals] = [:]
+        for node in nodes {
+            totals[node.fileType, default: Totals()].add(node)
+        }
+        return totals.map { category, sum in
+            FileTypeSummary(category: category, allocatedBytes: sum.allocated, logicalBytes: sum.logical,
+                            itemCount: sum.count, lowerBoundCount: sum.incomplete)
         }
         .sorted { lhs, rhs in
             if lhs.allocatedBytes != rhs.allocatedBytes {
@@ -282,8 +290,17 @@ struct TreemapGrouping: Hashable {
     ) -> TreemapGrouping {
         let limit = max(1, maxVisible)
 
-        // 一趟分类：只对可绘制项建索引并排序，避免整份复制 DiscoveryNode。
-        var drawable: [Int] = []
+        // 只保留能排进可见范围的候选项。缓冲区满两批再裁剪，避免给长尾逐项排序。
+        var order: [Int] = []
+        var cutoff: Int?
+        var drawableCount = 0
+        func precedes(_ lhs: Int, _ rhs: Int) -> Bool {
+            let left = nodes[lhs].measurement.allocatedBytes
+            let right = nodes[rhs].measurement.allocatedBytes
+            if left != right { return left > right }
+            let result = nodes[lhs].name.localizedStandardCompare(nodes[rhs].name)
+            return result == .orderedSame ? lhs < rhs : result == .orderedAscending
+        }
         var emptyCount = 0
         var unmeasuredCount = 0
         var incompleteCount = 0
@@ -312,14 +329,16 @@ struct TreemapGrouping: Hashable {
             }
             if !isComplete { lowerBoundNodeCount += 1 }
             totalBytes += node.measurement.allocatedBytes
-            drawable.append(index)
+            drawableCount += 1
+            if let cutoff, !precedes(index, cutoff) { continue }
+            order.append(index)
+            if order.count / 2 == limit {
+                order.sort(by: precedes)
+                order.removeLast(limit)
+                cutoff = order.last
+            }
         }
-        let order = drawable.sorted { lhs, rhs in
-            let lhsBytes = nodes[lhs].measurement.allocatedBytes
-            let rhsBytes = nodes[rhs].measurement.allocatedBytes
-            if lhsBytes != rhsBytes { return lhsBytes > rhsBytes }
-            return nodes[lhs].name.localizedStandardCompare(nodes[rhs].name) == .orderedAscending
-        }
+        order.sort(by: precedes)
 
         func makeResult(items: [TreemapItem]) -> TreemapGrouping {
             TreemapGrouping(
@@ -335,19 +354,14 @@ struct TreemapGrouping: Hashable {
             )
         }
 
-        guard order.count > limit else {
+        guard drawableCount > limit else {
             return makeResult(items: order.map { TreemapItem(node: nodes[$0]) })
         }
 
         var items = order.prefix(limit - 1).map { TreemapItem(node: nodes[$0]) }
-        var tailBytes: Int64 = 0
-        var tailMembers = 0
-        var tailLowerBound = 0
-        for index in order[(limit - 1)...] {
-            tailBytes += nodes[index].measurement.allocatedBytes
-            tailMembers += 1
-            if nodes[index].measurement.state != .complete { tailLowerBound += 1 }
-        }
+        let tailBytes = totalBytes - items.reduce(Int64(0)) { $0 + $1.bytes }
+        let tailMembers = drawableCount - items.count
+        let tailLowerBound = lowerBoundNodeCount - items.filter(\.isLowerBound).count
         if tailBytes > 0 {
             items.append(TreemapItem(
                 id: TreemapItem.otherID,
@@ -381,7 +395,7 @@ struct DistributionSnapshot: Hashable {
         var lookup: [String: DiscoveryNode] = [:]
         lookup.reserveCapacity(matched.count)
         for node in matched {
-            lookup[node.id, default: node] = node
+            lookup[node.id] = node
         }
         self.nodeLookup = lookup
     }

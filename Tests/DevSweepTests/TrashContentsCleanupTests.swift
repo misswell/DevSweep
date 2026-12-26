@@ -178,6 +178,88 @@ final class TrashContentsCleanupTests: XCTestCase {
         XCTAssertTrue(executor.trashed.isEmpty)
     }
 
+    func testTrashContentsRejectsNestedNonLogFileOrSymlinkAsWholeBatch() throws {
+        var homes: [URL] = []
+        defer {
+            for home in homes {
+                try? fileManager.removeItem(at: home)
+            }
+        }
+
+        for (label, isSymlink) in [("嵌套非日志文件", false), ("嵌套符号链接", true)] {
+            let home = try temporaryDirectory()
+            homes.append(home)
+            let logs = home.appendingPathComponent("Library/Logs")
+            let nested = logs.appendingPathComponent("app/nested")
+            try fileManager.createDirectory(at: nested, withIntermediateDirectories: true)
+            try Data("log".utf8).write(to: logs.appendingPathComponent("root.log"))
+            try Data("log".utf8).write(to: logs.appendingPathComponent("app/app.log"))
+
+            if isSymlink {
+                let target = home.appendingPathComponent("Documents/precious.log")
+                try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("keep".utf8).write(to: target)
+                try fileManager.createSymbolicLink(
+                    at: nested.appendingPathComponent("alias.log"),
+                    withDestinationURL: target
+                )
+            } else {
+                try Data("zip".utf8).write(to: nested.appendingPathComponent("release.zip"))
+            }
+
+            let executor = RecordingTrashExecutor()
+            let item = makeContentsItem(at: logs)
+            let report = CacheCleaner.clean(
+                [item],
+                context: context(for: [logs], home: home),
+                trashExecutor: executor
+            )
+
+            XCTAssertEqual(report.removed.count, 0, label)
+            XCTAssertEqual(report.failures.count, 1, label)
+            XCTAssertTrue(executor.trashed.isEmpty, "\(label)：整批拒绝时不能移走任何子项")
+            XCTAssertTrue(fileManager.fileExists(atPath: logs.path), "\(label)：日志目录必须保留")
+        }
+    }
+
+    func testTrashContentsTrashesNestedLogFiles() throws {
+        let home = try temporaryDirectory()
+        defer { try? fileManager.removeItem(at: home) }
+
+        let logs = home.appendingPathComponent("Library/Logs")
+        let nested = logs.appendingPathComponent("app/nested")
+        try fileManager.createDirectory(at: nested, withIntermediateDirectories: true)
+        let logFiles = [
+            logs.appendingPathComponent("root.log"),
+            logs.appendingPathComponent("app/app.log"),
+            nested.appendingPathComponent("worker.log"),
+        ]
+        for file in logFiles {
+            try Data("log".utf8).write(to: file)
+        }
+
+        let executor = RecordingTrashExecutor()
+        let item = makeContentsItem(at: logs)
+        let report = CacheCleaner.clean(
+            [item],
+            context: context(for: [logs], home: home),
+            trashExecutor: executor
+        )
+
+        XCTAssertTrue(report.failures.isEmpty, "\(report.failures)")
+        XCTAssertEqual(report.removed.count, 1)
+        XCTAssertFalse(executor.trashed.isEmpty, "嵌套 .log 文件应被清空")
+        XCTAssertFalse(executor.trashed.contains(logs.standardizedFileURL.path), "目录本身必须保留")
+        XCTAssertTrue(fileManager.fileExists(atPath: logs.path), "目录本身必须保留")
+        for file in logFiles {
+            let path = file.standardizedFileURL.path
+            XCTAssertTrue(
+                executor.trashed.contains { path == $0 || path.hasPrefix($0 + "/") },
+                "\(path) 应随清空被移走"
+            )
+        }
+    }
+
     private func temporaryDirectory() throws -> URL {
         let url = fileManager.temporaryDirectory
             .appendingPathComponent("DevSweepTrashContents-\(UUID().uuidString)")

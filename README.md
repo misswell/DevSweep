@@ -2,10 +2,11 @@
 
 DevSweep 是一个原生 SwiftUI macOS 开发者缓存清理工具，面向 Xcode、Rust/Tauri、Node、SwiftPM、Cargo、Gradle、Maven、Python、Go、Flutter、VS Code、Cursor 以及 OpenAI Codex、OpenCode、Claude Code、Goose 等 AI agent 开发环境。
 
-当前版本为 0.1.86
+当前版本为 0.1.87
 
 ## 当前功能
 
+- 普通扫描新增微信月度缓存、网易云音乐在线播放缓存、部分应用的网络与模型编译缓存，以及微信、QQ、腾讯电脑管家和 Codex 等应用超过 24 小时未修改的日志。默认不勾选，清理前复查文件占用。聊天附件和下载歌曲不在这些规则内。用户日志目录混有归档、符号链接或未知文件时，仅允许逐项检查。
 - 深度扫描识别自托管 GitHub Actions Runner 的 Cargo 中间目录，以及构建日志目录中的 Xcode 缓存。普通扫描识别 T3 Code 的 Codex 下载缓存。这些项目默认不勾选。DeepSeek Harness 升级备份和带有 Git 仓库及打包目录的临时验收工作区仅显示占用。
 
 - 新增「磁盘发现」页：一次 `fts` 遍历为选中的根目录建立完整层级快照，内存中以扁平数组保存节点和父子索引，目录占用在后序汇总，硬链接按 (device, inode) 去重；本层列表、嵌套树图、类型统计和详情都读取同一份快照，切换图表或下钻不会重新扫描文件系统。按空间从大到小排列；包含隐藏目录，但不跟随符号链接、不跨卷遍历。默认阈值为 100 MB，可调整为 10 MB–10 GB；不完整的统计也不会被阈值隐藏。每个条目展示分类（已知缓存、项目生成物、开发环境、AI 模型、系统管理、未识别）、识别证据、修改时间和「≥ 实际占用」提示，并汇总隐藏项、被过滤项、符号链接、跨卷跳过与权限诊断。可以逐层进入或返回上级查看，路径与阈值会持久化，也可以临时忽略条目后恢复；低于列表阈值的条目仍进入图表和类型统计，保证面积与合计不被阈值截断。
@@ -90,6 +91,10 @@ git push origin v<version>
 `scripts/build_app.sh` 默认拒绝没有 Developer ID 的构建，避免误把临时签名包上传到 Release。发布前必须确认 `codesign` 显示 `Developer ID Application`、`spctl` 通过且 `xcrun stapler validate` 成功。在线更新要求 Release 资产使用 `DevSweep-<version>-macos.zip` 文件名，并保留 GitHub 自动生成的 SHA-256 digest。包含在线更新功能的首个版本之前，旧安装需要手动安装一次。
 
 依赖缓存回归可用 `swift test --filter DependencyCacheCleanupTests`。覆盖同包多版本批量保护、规则持久化、相邻命名空间、未来版本、本地安装或缺少下载记录的 Maven 制品、预览后变更的下载状态、Git 跟踪变化、活动进程和包含白名单子项的整目录删除。测试只使用临时仓库；真实私有仓库和已安装版本升级需另行验证。
+
+用 `swift test --filter FileDistributionTests` 检查发现页的 20 万条目快照。分批筛选后的排序、同名同大小条目的顺序及「其他」的数量、大小和下限标记应与完整排序一致。
+
+用 `swift test --filter 'AppResidue|TrashContentsCleanupTests'` 检查应用缓存与日志。微信月份或账号不匹配、日志近期写入、缓存混入其他文件、文件在用或占用未知时应跳过。用户日志目录混有发布 ZIP 或链接时，清空操作必须在移动第一项前拒绝。真机另需在具备容器读取权限的环境核对微信与网易云音乐的实际目录。
 
 应用缓存漏扫和误报回归可用 `swift test --filter ScannerCoverageTests`。覆盖应用多资料目录、更新包和解包目录、视频渲染中间帧、Colima 虚拟磁盘及开发临时工作区。账户存储、离线数据和符号链接保留原有保护。
 

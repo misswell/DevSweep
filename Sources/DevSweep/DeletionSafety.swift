@@ -94,6 +94,7 @@ enum DeletionValidationError: LocalizedError, Equatable {
     case dependencyRepository
     case gitTracked
     case gitStatusUnavailable
+    case mixedLogDirectory
 
     var errorDescription: String? {
         switch self {
@@ -117,6 +118,8 @@ enum DeletionValidationError: LocalizedError, Equatable {
             return "目标包含 Git 跟踪的文件或仓库元数据，已跳过"
         case .gitStatusUnavailable:
             return "无法确认目标的 Git 跟踪状态，已跳过"
+        case .mixedLogDirectory:
+            return "日志目录含其他文件、链接或不可读内容，已阻止整体清空。请逐项处理日志。"
         }
     }
 }
@@ -237,6 +240,10 @@ struct DeletionValidator {
             }
             guard !containsExact(standardized, in: context.projectRoots + context.allowedRoots) else {
                 throw DeletionValidationError.protectedPath
+            }
+            if standardized.path == context.home.appendingPathComponent("Library/Logs").path,
+               !AppResidue.containsOnlyLogs(standardized) {
+                throw DeletionValidationError.mixedLogDirectory
             }
         } else {
             let exactProtectedPaths = context.protectedPaths

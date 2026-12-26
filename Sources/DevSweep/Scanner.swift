@@ -649,6 +649,7 @@ struct CacheScanner {
         var collector = ScanCollector()
         return dependencyLocations + fixedLocations
             + scopedStorageLocations(home: home, collector: &collector, progress: { _ in })
+            + AppResidue.locations(home: home)
     }
 
     /// 需要「清空内容、保留目录」的根目录。
@@ -675,7 +676,7 @@ struct CacheScanner {
             category: "项目日志",
             name: "用户日志目录（清空内容）",
             relativePath: "Library/Logs",
-            note: "清空 ~/Library/Logs 里的全部子项，目录本身保留；仅为日志与崩溃记录，删除后无法再排查历史问题"
+            note: "仅在目录内全为日志或崩溃报告时允许清空。含发布包、构建目录中的其他文件或无法核实内容时，请逐项处理。"
         ),
         ContentsRule(
             category: "应用缓存",
@@ -717,17 +718,18 @@ struct CacheScanner {
 
         for rule in contentsRuleTemplates {
             let path = home.appendingPathComponent(rule.relativePath)
+            let protectedLogs = rule.relativePath == "Library/Logs" && !AppResidue.containsOnlyLogs(path)
             if let item = makeItem(
                 category: rule.category,
                 name: rule.name,
                 path: path,
-                risk: .review,
+                risk: protectedLogs ? .manual : .review,
                 note: rule.note,
                 collector: &collector,
                 progress: progress,
                 isSelected: false,
                 kind: .trashContents,
-                statusTitle: "清空内容"
+                statusTitle: protectedLogs ? "需逐项检查" : "清空内容"
             ) {
                 items.append(item)
             }
@@ -1006,6 +1008,17 @@ struct CacheScanner {
             makeItem(
                 category: location.category, name: location.name, path: location.url,
                 risk: location.risk, note: location.note, collector: &collector, progress: progress
+            )
+        }
+
+        let residues = AppResidue.locations(home: home)
+        let sizes = StorageMeasurementService.measure(residues.map(\.url))
+        items += residues.compactMap { location in
+            guard let size = sizes[location.url.standardizedFileURL.path], size.isComplete else { return nil }
+            return makeItem(
+                category: location.category, name: location.name, path: location.url,
+                risk: location.risk, note: location.note, collector: &collector, progress: progress,
+                isSelected: false, measurement: size
             )
         }
 
@@ -3249,6 +3262,8 @@ struct CacheCleaner {
         }
         let cargoIsBuilding = cargoProfileLocks.contains { CacheScanner.cargoLockIsHeld($0) == true }
 
+        var checkedOpenFiles = false
+        var openFiles: OpenFileSnapshot?
         for item in items {
             do {
                 if XCTestDeviceLocator.isXCTestDevicesPath(item.path, home: context.home) {
@@ -3266,6 +3281,13 @@ struct CacheCleaner {
                 }
                 switch item.kind {
                 case .trash:
+                    if AppResidue.manages(item.path, home: context.home) {
+                        if !checkedOpenFiles {
+                            openFiles = OpenFileSnapshot.capture(using: temporaryWorkspaceProcessRunner)
+                            checkedOpenFiles = true
+                        }
+                        try AppResidue.validate(item.path, home: context.home, snapshot: openFiles)
+                    }
                     if let rule = smartRules[item.path.path] {
                         guard rule.validates(item.path, home: context.home, whitelist: context.whitelistedPaths) else {
                             throw DeletionValidationError.unsupportedTarget
