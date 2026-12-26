@@ -1,7 +1,7 @@
 import Foundation
 
-struct FileIdentity: Hashable {
-    enum Kind: String, Hashable {
+struct FileIdentity: Hashable, Sendable {
+    enum Kind: String, Hashable, Sendable {
         case regular
         case directory
         case other
@@ -184,8 +184,14 @@ struct DeletionValidator {
         try validate(item: item, context: context, repository: repository)
     }
 
+    static func validateChromeModel(_ version: ChromeModelInventory.Version, context: DeletionContext) throws {
+        guard ChromeModelInventory.isVersionPath(version.path, home: context.home),
+              version.identity.kind == .directory else { throw DeletionValidationError.unsupportedTarget }
+        try validate(item: version.item, context: context, repository: nil, chromeModel: true)
+    }
+
     private static func validate(item: CacheItem, context: DeletionContext,
-                                 repository: DependencyRepository?) throws {
+                                 repository: DependencyRepository?, chromeModel: Bool = false) throws {
         // `.trashContents` 校验的是「要被清空的目录」：它必须是真实目录、不在白名单/
         // 保护路径里、身份未变；真正删除的是它的子项（由 CacheCleaner 逐个移入废纸篓）。
         guard item.kind == .trash
@@ -254,7 +260,7 @@ struct DeletionValidator {
             }
         }
 
-        if item.kind != .simulatorDevice,
+        if item.kind != .simulatorDevice, !chromeModel,
            QuickCleanInspector.isReservedPath(standardized, home: context.home) {
             throw DeletionValidationError.unsupportedTarget
         }

@@ -122,6 +122,10 @@ enum QuickCleanInspector {
     }
 
     static func isReservedPath(_ path: URL, home: URL) -> Bool {
+        if PathWhitelist.overlaps(path, protectedPaths: [
+            ChromeModelInventory.root(home: home), ChromeModelInventory.manifestRoot(home: home),
+            ChromeModelSettings.file(home: home)
+        ]) { return true }
         let reserved = manualPaths.map { URL(fileURLWithPath: $0) }
             + [home.appendingPathComponent("Library/Developer/CoreSimulator/Devices")]
         return reserved.contains {

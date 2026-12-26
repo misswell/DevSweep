@@ -121,6 +121,13 @@ struct CacheScanner {
             dependencyRepositoryItem($0, collector: &collector, progress: progress)
         }
         items += fixedItems(home: home, collector: &collector, progress: progress)
+        let chromeModels = ChromeModelInventory.scan(home: home)
+        items += chromeModels.versions.map(\.item)
+        if let warning = chromeModels.warning {
+            collector.skipped(ChromeModelInventory.root(home: home).deletingLastPathComponent(),
+                              reason: "Chrome 设备端 AI · " + warning,
+                              kind: chromeModels.inaccessible ? .inaccessible : .skipped)
+        }
         if includeSystemCaches {
             items += systemItems(collector: &collector, progress: progress)
         }
@@ -301,7 +308,8 @@ struct CacheScanner {
             permissionFailures: collector.permissionFailures,
             incompleteMeasurements: uniqueItems.filter { $0.sizeWarning != nil }.count,
             diagnostics: collector.diagnostics,
-            duration: Date().timeIntervalSince(startedAt)
+            duration: Date().timeIntervalSince(startedAt),
+            chromeModels: chromeModels
         )
     }
 
@@ -3448,6 +3456,11 @@ final class DevSweepStore: ObservableObject {
     @Published private(set) var showsCleanupWarnings: Bool
     @Published private(set) var showsTrashEmptyingWarnings: Bool
     @Published private(set) var lastReport: ScanReport?
+    @Published private(set) var chromeModels: ChromeModelInventory?
+    @Published private(set) var chromeSetting: ChromeModelSettings?
+    @Published private(set) var chromeMessage: String?
+    @Published private(set) var chromeError: String?
+    @Published private(set) var inspectingChrome = false
     /// 普通清理成功后的递增标记；发现页据此重新测量受影响的目录。
     @Published private(set) var cleanupGeneration = 0
     @Published private(set) var scanProgress = ScanProgress()
@@ -3778,6 +3791,7 @@ final class DevSweepStore: ObservableObject {
             !cleanedDuringScan.contains(QuickCleanRegistry.key(for: $0.path))
         }
         lastReport = report
+        chromeModels = report.chromeModels
         rebuildItems()
         scanProgress = ScanProgress(
             phase: "扫描完成",
@@ -3788,6 +3802,55 @@ final class DevSweepStore: ObservableObject {
         )
         if refreshQuickClean && !quickCleanEntries.isEmpty {
             refreshQuickCleanSnapshots(force: true)
+        }
+    }
+
+    var chromeSettingProtected: Bool {
+        PathWhitelist.overlaps(ChromeModelSettings.file(home: home), protectedPaths: whitelistedPaths)
+            || ChromeModelInventory.hasProtectedModel(home: home, whitelist: whitelistedPaths)
+    }
+
+    /// A page refresh only inspects Chrome. Mutations share the global cleanup lock
+    /// so a scan, whitelist change or scheduled cleanup cannot replace the targets.
+    func manageChrome(_ action: ChromeModelAction) {
+        guard !isScanning, !isCleaning, !inspectingChrome else { return }
+        let refresh = action == .refresh
+        if !refresh {
+            isCleaning = true
+            chromeMessage = nil
+        }
+        inspectingChrome = true
+        chromeError = nil
+        let home = home, whitelist = whitelistedPaths, projects = projectRoots
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try action.perform(home: home, whitelist: whitelist, projects: projects) }
+            let inventory = ChromeModelInventory.scan(home: home)
+            let preference = ChromeModelSettings.read(home: home, managed: ChromeModelSettings.isManaged,
+                                                      supported: ChromeModelSettings.isSupported)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if !refresh { self.isCleaning = false }
+                self.inspectingChrome = false
+                self.chromeSetting = preference
+                if !self.isScanning, inventory != self.chromeModels {
+                    self.chromeModels = inventory
+                    if self.lastReport != nil {
+                        self.rawScanItems.removeAll {
+                            $0.category == "浏览器缓存" && ChromeModelInventory.isVersionPath($0.path, home: home)
+                        }
+                        self.rawScanItems += inventory.versions.map(\.item)
+                        self.rawScanItems.sort { $0.size > $1.size }
+                        self.rebuildItems()
+                    }
+                }
+                switch result {
+                case let .success(message):
+                    if case .trash = action { self.cleanupGeneration += 1 }
+                    self.chromeMessage = message
+                case let .failure(error):
+                    self.chromeError = error.localizedDescription
+                }
+            }
         }
     }
 

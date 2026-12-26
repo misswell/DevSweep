@@ -110,6 +110,7 @@ enum SidebarDestination: Hashable {
     /// Xcode 空间：按 Xcode 自己的存储语义（可重建 / 需确认 / 手动）分 13 类，
     /// 含模拟器 Runtime 与归档的逐项选择。
     case xcodeStorage
+    case chromeModels
     case category(String)
 
     /// 侧栏页面决定清理范围：「全部项目」是全量，分类页只有该分类；
@@ -119,7 +120,7 @@ enum SidebarDestination: Hashable {
         case .all: return items
         case .projectArtifacts: return items.filter { $0.projectRoot != nil }
         case .category(let category): return items.filter { $0.category == category }
-        case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage: return []
+        case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage, .chromeModels: return []
         }
     }
 }
@@ -190,7 +191,7 @@ struct ContentView: View {
     private var showsCacheList: Bool {
         switch destination {
         case .all, .projectArtifacts, .category: return true
-        case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage: return false
+        case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage, .chromeModels: return false
         }
     }
 
@@ -220,7 +221,7 @@ struct ContentView: View {
         case .all: return "全部项目"
         case .projectArtifacts: return "项目构建物"
         case .category(let category): return category
-        case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage:
+        case .quickClean, .whitelist, .backgroundProcesses, .storageDiscovery, .xcodeStorage, .chromeModels:
             return "当前页面"
         }
     }
@@ -281,6 +282,7 @@ struct ContentView: View {
         case .whitelist: return "白名单"
         case .backgroundProcesses: return "后台进程"
         case .xcodeStorage: return "Xcode 空间"
+        case .chromeModels: return "Chrome 本地 AI"
         case .storageDiscovery: return "磁盘发现"
         case .category(let category): return category
         }
@@ -288,6 +290,7 @@ struct ContentView: View {
 
     private var headerSubtitle: String {
         switch destination {
+        case .chromeModels: return "管理 Google Chrome 稳定版下载的设备端生成式模型"
         case .backgroundProcesses: return backgroundProcesses.status
         case .xcodeStorage: return "按可重建性分类清理 Xcode 缓存、Runtime 与归档"
         case .storageDiscovery: return "浏览空间去向；仅明确识别的缓存可加入本次清理"
@@ -297,6 +300,7 @@ struct ContentView: View {
 
     private var isHeaderWorking: Bool {
         switch destination {
+        case .chromeModels: return store.inspectingChrome || store.isScanning || store.isCleaning
         case .backgroundProcesses: return backgroundProcesses.isWorking
         case .xcodeStorage: return store.isScanning || store.isCleaning || xcodeRuntimeSource.isRefreshing
         case .storageDiscovery: return storageDiscovery.isScanning
@@ -487,6 +491,14 @@ struct ContentView: View {
                     )
                     .tag(SidebarDestination.xcodeStorage)
                     SidebarRow(
+                        title: "Chrome 本地 AI",
+                        subtitle: "查看模型与自动下载设置",
+                        icon: "cpu.fill",
+                        size: store.chromeModels.flatMap { $0.versions.isEmpty ? nil : $0.bytes },
+                        sizeIsLowerBound: store.chromeModels?.warning != nil
+                    )
+                    .tag(SidebarDestination.chromeModels)
+                    SidebarRow(
                         title: "磁盘发现",
                         subtitle: "只读发现大目录与文件分布",
                         icon: "externaldrive",
@@ -584,6 +596,9 @@ struct ContentView: View {
                             scanSummaryCard(report)
                         }
 
+                        if destination == .category("浏览器缓存") {
+                            Button("管理 Chrome 设备端模型与自动下载…") { destination = .chromeModels }
+                        }
                         toolbar(items: items)
 
                         if store.isScanning && !hasScanReport {
@@ -631,6 +646,8 @@ struct ContentView: View {
                                 }
                             }
                         )
+                    case .chromeModels:
+                        ChromeModelView(store: store)
                     case .storageDiscovery:
                         StorageDiscoveryView(
                             store: storageDiscovery,
@@ -668,6 +685,8 @@ struct ContentView: View {
             if isHeaderWorking {
                 ProgressView()
                     .controlSize(.small)
+            } else if destination == .chromeModels {
+                Button("重新检测") { store.manageChrome(.refresh) }
             } else if destination == .storageDiscovery {
                 Label("默认只读", systemImage: "lock.shield")
                     .font(.caption.weight(.medium))
@@ -706,7 +725,7 @@ struct ContentView: View {
             }
             .buttonStyle(.bordered)
             .help("查看清理范围和安全说明")
-            if destination != .storageDiscovery {
+            if destination != .storageDiscovery && destination != .chromeModels {
                 Button {
                     if destination == .backgroundProcesses { backgroundProcesses.scan() }
                     else { store.scan() }

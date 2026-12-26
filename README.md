@@ -2,9 +2,13 @@
 
 DevSweep 是一个原生 SwiftUI macOS 开发者缓存清理工具，面向 Xcode、Rust/Tauri、Node、SwiftPM、Cargo、Gradle、Maven、Python、Go、Flutter、VS Code、Cursor 以及 OpenAI Codex、OpenCode、Claude Code、Goose 等 AI agent 开发环境。
 
-当前版本为 0.1.88
+当前版本为 0.1.89
 
 ## 当前功能
+
+- 「Chrome 本地 AI」可单独检测 Google Chrome 稳定版默认用户数据目录中的设备端生成式模型。普通扫描也会把已核实的版本列在「浏览器缓存」，不会加入批量、常用或定时清理。退出 Chrome 后可逐个版本移入废纸篓，下载偏好保持原样，浏览器仍可能重新下载。
+- 要停止下载，推荐在 Chrome 地址栏打开 `chrome://settings/ai`，关闭「设备端 AI」。根据 [Google 说明](https://support.google.com/chrome/answer/16961953)，Chrome 会移除这些模型，关闭期间不会重下。重新开启后可按需下载，依赖本地生成式模型的功能会恢复。
+- DevSweep 也提供可选的「禁止重新下载」开关。确认后直接修改该安装共享的 `Local State` 中[设备端 AI 用户偏好](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/components/optimization_guide/core/model_execution/on_device_prefs.cc)。这是非官方方式，限定 Chrome 150 及以上、已识别的配置结构。写入结果不代表 Chrome 已执行，启动后请在浏览器中核对。发现管理策略、配置不可读或 Chrome 未完全退出时不会写入。不会自动修改系统策略、退出浏览器或申请权限。
 
 - 普通扫描新增微信月度缓存、网易云音乐在线播放缓存、部分应用的网络与模型编译缓存，以及微信、QQ、腾讯电脑管家和 Codex 等应用超过 24 小时未修改的日志。默认不勾选，清理前复查文件占用。聊天附件和下载歌曲不在这些规则内。用户日志目录混有归档、符号链接或未知文件时，仅允许逐项检查。
 - 深度扫描识别自托管 GitHub Actions Runner 的 Cargo 中间目录，以及构建日志目录中的 Xcode 缓存。普通扫描识别 T3 Code 的 Codex 下载缓存。这些项目默认不勾选。DeepSeek Harness 升级备份和带有 Git 仓库及打包目录的临时验收工作区仅显示占用。
@@ -93,6 +97,8 @@ git push origin v<version>
 依赖缓存回归可用 `swift test --filter DependencyCacheCleanupTests`。覆盖同包多版本批量保护、规则持久化、相邻命名空间、未来版本、本地安装或缺少下载记录的 Maven 制品、预览后变更的下载状态、Git 跟踪变化、活动进程和包含白名单子项的整目录删除。测试只使用临时仓库；真实私有仓库和已安装版本升级需另行验证。
 
 用 `swift test --filter FileDistributionTests` 检查发现页的 20 万条目快照。分批筛选后的排序、同名同大小条目的顺序及「其他」的数量、大小和下限标记应与完整排序一致。
+
+Chrome 回归可用 `swift test --filter ChromeModel`。覆盖新旧模型目录、版本与权重校验、未知文件、链接、白名单、运行状态、配置变更和开关往返。仅在临时目录验证写入与移动。真实浏览器重启后的设置生效、模型移除、重新下载和系统权限切换需另行验证。
 
 模拟器回归可用 `swift test --filter "Simulator|XcodeSelection|XcodeStorageOverview|XCTestActivity"`。覆盖旧勾选恢复、分类与逐项计划、活动变化、目录重定向、设备关联不明、镜像重复统计和删除后仍有登记等情况。测试使用临时目录与模拟命令，真实设备删除和镜像卸载未做破坏性验证。
 

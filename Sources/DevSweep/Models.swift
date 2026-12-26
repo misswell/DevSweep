@@ -714,6 +714,7 @@ struct ScanReport {
     let incompleteMeasurements: Int
     let diagnostics: [ScanDiagnostic]
     let duration: TimeInterval
+    var chromeModels: ChromeModelInventory? = nil
 }
 
 extension Int64 {
