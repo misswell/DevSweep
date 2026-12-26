@@ -103,6 +103,15 @@ enum QuickCleanInspector {
     static func registrationKind(
         for item: CacheItem, home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> QuickCleanEntry.TargetKind? {
+        if item.kind == .acceptanceArtifact {
+            // 菜单展示只使用扫描证据，避免在主线程对 App 和 DMG 重新计算摘要。
+            guard item.risk != .manual, let proof = item.acceptanceArtifact,
+                  proof.path.standardizedFileURL.path == item.path.standardizedFileURL.path,
+                  proof.kind.rawValue == item.identifier,
+                  item.expectedFileIdentity?.kind == (proof.kind.isFile ? .regular : .directory)
+            else { return nil }
+            return .acceptanceArtifact
+        }
         if item.kind == .temporaryCache, item.risk != .manual {
             return TemporaryWorkspace.isQuickCleanCache(item.path, home: home) ? .temporaryCache : nil
         }
@@ -112,7 +121,7 @@ enum QuickCleanInspector {
         }
         if item.kind == .trash, item.risk == .manual,
            manualPaths.contains(item.path.standardizedFileURL.path) { return .manual }
-        guard item.kind == .trash, item.risk != .manual else { return nil }
+        guard item.kind == .trash, item.risk != .manual, AcceptanceArtifact.workspace(for: item.path) == nil else { return nil }
         if item.category == "Rust / Tauri 项目", CacheScanner.cargoBuildFileProfile(for: item.path) != nil {
             return .cargoBuildFile
         }
@@ -136,7 +145,10 @@ enum QuickCleanInspector {
         }
     }
 
-    private static func validatedIdentity(for entry: QuickCleanEntry, home: URL) -> FileIdentity? {
+    private static func validatedIdentity(
+        for entry: QuickCleanEntry, home: URL,
+        onArtifact: (AcceptanceArtifact, URL) -> Void = { _, _ in }
+    ) -> FileIdentity? {
         guard entry.isAutomatic, entry.smartRule == nil else { return nil }
         let url = URL(fileURLWithPath: entry.path)
         guard (try? DeletionValidator.validateQuickCleanRegistration(
@@ -144,6 +156,14 @@ enum QuickCleanInspector {
         )) != nil,
               let identity = FileIdentity.capture(url),
               identity.kind == (entry.allowsRegularFile ? .regular : .directory) else { return nil }
+        if entry.targetKind == .acceptanceArtifact {
+            guard entry.acceptanceKind != nil,
+                  let workspace = AcceptanceArtifact.workspace(for: url),
+                  let artifact = AcceptanceArtifact.match(url, identifier: entry.identifier) else { return nil }
+            onArtifact(artifact, workspace)
+        } else if AcceptanceArtifact.workspace(for: url) != nil {
+            return nil
+        }
         if entry.targetKind == .temporaryCache, !TemporaryWorkspace.isQuickCleanCache(url, home: home) { return nil }
         if entry.isCargoBuildFile, CacheScanner.cargoBuildFileProfile(for: url) == nil { return nil }
         if entry.isUpdateArchive,
@@ -169,13 +189,15 @@ enum QuickCleanInspector {
     private static func automaticSnapshot(
         for entry: QuickCleanEntry,
         identity: FileIdentity,
-        measurement: StorageMeasurement
+        measurement: StorageMeasurement,
+        protection: String?
     ) -> QuickCleanSnapshot {
         QuickCleanSnapshot(
             entry: entry,
             exists: true,
             measurement: measurement,
             fileIdentity: identity,
+            protection: protection,
             note: measurement.warning
         )
     }
@@ -270,6 +292,8 @@ enum QuickCleanInspector {
     ) -> [QuickCleanSnapshot] {
         // 按索引而不是按 id 收集：结果必须与传入条目一一对应、顺序一致。
         var slots = [QuickCleanSnapshot?](repeating: nil, count: entries.count)
+        let activity = AcceptanceActivity()
+        var protections: [Int: String] = [:]
         var directorySlots: [(index: Int, entry: QuickCleanEntry, url: URL, identity: FileIdentity)] = []
 
         for (index, entry) in entries.enumerated() where entry.isAutomatic {
@@ -292,14 +316,19 @@ enum QuickCleanInspector {
                 )
                 continue
             }
-            guard let identity = validatedIdentity(for: entry, home: home) else {
-                slots[index] = invalidAutomaticSnapshot(for: entry, note: notes[entry.id])
+            guard let identity = validatedIdentity(for: entry, home: home, onArtifact: { artifact, workspace in
+                if let reason = activity.protection(for: artifact, in: workspace) {
+                    protections[index] = reason == .inUse ? "正在使用，已自动跳过" : "无法确认占用，已自动跳过"
+                }
+            }) else {
+                let note = entry.targetKind == .acceptanceArtifact ? "产物不存在或无法核实，已跳过" : notes[entry.id]
+                slots[index] = invalidAutomaticSnapshot(for: entry, note: note)
                 continue
             }
             let url = URL(fileURLWithPath: entry.path)
             if identity.kind == .regular {
                 slots[index] = automaticSnapshot(
-                    for: entry, identity: identity, measurement: fileMeasurement(for: url)
+                    for: entry, identity: identity, measurement: fileMeasurement(for: url), protection: protections[index]
                 )
             } else {
                 directorySlots.append((index, entry, url, identity))
@@ -332,7 +361,7 @@ enum QuickCleanInspector {
             onMeasurement: { path, measurement in
                 for item in rowsByPath[path] ?? [] {
                     let snapshot = automaticSnapshot(
-                        for: item.entry, identity: item.identity, measurement: measurement
+                        for: item.entry, identity: item.identity, measurement: measurement, protection: protections[item.index]
                     )
                     slots[item.index] = snapshot
                     publish(snapshot)
@@ -345,7 +374,7 @@ enum QuickCleanInspector {
         for item in directorySlots {
             guard let measurement = measurements[item.url.path] else { continue }
             slots[item.index] = automaticSnapshot(
-                for: item.entry, identity: item.identity, measurement: measurement
+                for: item.entry, identity: item.identity, measurement: measurement, protection: protections[item.index]
             )
         }
 
@@ -387,11 +416,13 @@ enum QuickCleanInspector {
     static func executableItems(
         for entries: [QuickCleanEntry], home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [CacheItem] {
-        var validated: [(entry: QuickCleanEntry, url: URL, identity: FileIdentity)] = []
+        var validated: [(entry: QuickCleanEntry, url: URL, identity: FileIdentity, artifact: AcceptanceArtifact?)] = []
         for entry in entries {
             let url = URL(fileURLWithPath: entry.path)
-            guard let identity = validatedIdentity(for: entry, home: home) else { continue }
-            validated.append((entry, url, identity))
+            var proof: AcceptanceArtifact?
+            guard let identity = validatedIdentity(for: entry, home: home, onArtifact: { artifact, _ in proof = artifact })
+            else { continue }
+            validated.append((entry, url, identity, proof))
         }
         guard !validated.isEmpty else { return [] }
 
@@ -406,18 +437,27 @@ enum QuickCleanInspector {
             let measurement = item.identity.kind == .directory
                 ? directoryMeasurements[item.url.path]
                 : fileMeasurement(for: item.url)
-            return CacheItem(
+            let kind: CleanupKind
+            switch item.entry.targetKind {
+            case .temporaryCache: kind = .temporaryCache
+            case .acceptanceArtifact: kind = .acceptanceArtifact
+            default: kind = .trash
+            }
+            var candidate = CacheItem(
                 category: item.entry.category,
                 name: item.entry.displayName,
                 path: item.url,
                 size: measurement?.allocatedBytes ?? 0,
                 sizeWarning: measurement?.warning,
                 details: item.url.devSweepDisplayPath,
-                risk: item.entry.targetKind == .temporaryCache ? .review : .safe,
-                kind: item.entry.targetKind == .temporaryCache ? .temporaryCache : .trash,
+                risk: kind == .trash ? .safe : .review,
+                kind: kind,
+                identifier: item.entry.acceptanceKind?.rawValue,
                 expectedFileIdentity: item.identity,
                 note: "常用清理"
             )
+            candidate.acceptanceArtifact = item.artifact
+            return candidate
         }
     }
 }

@@ -325,6 +325,7 @@ struct CacheScanner {
         )
         let temporaryPaths = Set(items.filter {
             $0.kind == .temporaryWorkspace || $0.kind == .temporaryCache || $0.kind == .temporaryArtifact
+                || $0.kind == .acceptanceArtifact
         }.map { $0.path.standardizedFileURL.path })
         let candidates = items.enumerated()
             .sorted {
@@ -795,9 +796,12 @@ struct CacheScanner {
         let workspaces = directories.filter { acceptance.contains($0) || TemporaryWorkspace.isDeveloperWorkspace($0) }
         let xcodeArtifacts = directories.filter { !acceptance.contains($0) }.flatMap(TemporaryWorkspace.standaloneXcodeArtifacts)
         let artifacts = workspaces.map { acceptance.contains($0) ? [] : TemporaryWorkspace.artifacts(in: $0) }
+        let verified = Dictionary(uniqueKeysWithValues: acceptance.map { ($0, AcceptanceArtifact.discover(in: $0)) })
+        let activity = AcceptanceActivity()
         // A benchmark workspace can contain millions of files. Share one bounded
         // measurement across the batch and keep the read-only rows if it times out.
-        let measuredPaths = artifacts.flatMap { $0 } + workspaces + xcodeArtifacts.map(\.path)
+        let children = verified.values.flatMap { $0.map(\.path) }
+        let measuredPaths = children + artifacts.flatMap { $0 } + workspaces + xcodeArtifacts.map(\.path)
         let measurements = StorageMeasurementService.measure(measuredPaths, timeout: 120)
         let standaloneItems = xcodeArtifacts.compactMap { artifact -> CacheItem? in
             guard let measured = measurements[artifact.path.standardizedFileURL.path] else { return nil }
@@ -818,6 +822,21 @@ struct CacheScanner {
                     collector: &collector, progress: progress, kind: TemporaryWorkspace.workspaceArtifactKind(artifact),
                     measurement: measured, includeUnmeasured: true
                 )
+            }
+            for artifact in verified[workspace] ?? [] {
+                let busy = activity.protection(for: artifact, in: workspace)
+                let path = artifact.path.standardizedFileURL
+                guard let measured = measurements[path.path],
+                      var item = makeItem(
+                        category: "测试产物", name: "\(artifact.kind.title) · \(path.lastPathComponent)",
+                        path: path, risk: .review, note: artifact.note,
+                        collector: &collector, progress: progress, kind: .acceptanceArtifact,
+                        identifier: artifact.kind.rawValue,
+                        statusTitle: busy.map { $0 == .inUse ? "使用中，清理时复查" : "占用不明，清理时复查" },
+                        measurement: measured
+                      ) else { continue }
+                item.acceptanceArtifact = artifact
+                items.append(item)
             }
             guard let measured = measurements[workspace.standardizedFileURL.path] else { return items }
             if let warning = measured.warning {
@@ -3205,6 +3224,7 @@ struct CacheCleaner {
     ) -> CleanupReport {
         var removed: [CacheItem] = []
         var failures: [(CacheItem, String)] = []
+        var skipped: [(CacheItem, String)] = []
 
         // TOCTOU 防护：扫描结果可能早已过期（扫描时空闲、点击清理时测试已启动），
         // 实际删除前必须重新确认 XCTest 状态。同一次批量清理只检查一次：
@@ -3258,6 +3278,15 @@ struct CacheCleaner {
                         if let reason = smartActivity.protection(for: item.path) {
                             throw NSError(domain: "DevSweep", code: 4, userInfo: [NSLocalizedDescriptionKey: reason])
                         }
+                    }
+                    try DeletionValidator.validate(item: item, context: context)
+                    try trashExecutor.trash(item.path)
+                case .acceptanceArtifact:
+                    do {
+                        try AcceptanceArtifact.validate(item, within: temporaryWorkspaceRoot, runner: temporaryWorkspaceProcessRunner)
+                    } catch let reason as TemporaryWorkspaceCleanupError {
+                        skipped.append((item, reason == .inUse ? "验收产物正在使用" : "无法确认占用状态"))
+                        continue
                     }
                     try DeletionValidator.validate(item: item, context: context)
                     try trashExecutor.trash(item.path)
@@ -3317,7 +3346,7 @@ struct CacheCleaner {
                 failures.append((item, error.localizedDescription))
             }
         }
-        return CleanupReport(removed: removed, failures: failures)
+        return CleanupReport(removed: removed, failures: failures, skipped: skipped)
     }
 
     static func clean(_ items: [CacheItem]) -> CleanupReport {
@@ -3415,6 +3444,7 @@ struct ScheduledMaintenanceSummary {
     let emptyTrashRemovedCount: Int
     let emptyTrashBytes: Int64
     let emptyTrashFailureCount: Int
+    var skippedCount: Int = 0
 }
 
 enum ScheduledMaintenanceOutcome {
@@ -4131,10 +4161,11 @@ final class DevSweepStore: ObservableObject {
                 rejected += 1
                 continue
             }
-            if kind == .directory || kind == .temporaryCache || kind == .updateArchive || kind == .cargoBuildFile {
+            if kind != .manual && kind != .simulatorDevice {
                 guard !QuickCleanInspector.isReservedPath(item.path, home: home),
                       (try? DeletionValidator.validateQuickCleanRegistration(
                         path: item.path, allowRegularFile: kind == .updateArchive || kind == .cargoBuildFile
+                            || (kind == .acceptanceArtifact && item.acceptanceArtifact?.kind.isFile == true)
                       )) != nil else {
                     rejected += 1
                     continue
@@ -4152,7 +4183,7 @@ final class DevSweepStore: ObservableObject {
                 category: item.category,
                 dateAdded: Date(),
                 targetKind: kind,
-                identifier: kind == .simulatorDevice ? item.identifier : nil,
+                identifier: kind == .simulatorDevice || kind == .acceptanceArtifact ? item.identifier : nil,
                 exactPath: true
             )
             if let rule = entry.proposedRule(home: home), authorizedRules.contains(rule) {
@@ -4554,7 +4585,8 @@ final class DevSweepStore: ObservableObject {
             failureCount: failureCount,
             emptyTrashRemovedCount: trashRemovedCount,
             emptyTrashBytes: trashBytes,
-            emptyTrashFailureCount: trashFailureCount
+            emptyTrashFailureCount: trashFailureCount,
+            skippedCount: cleanupReport?.skipped.count ?? 0
         )))
     }
 
@@ -4689,6 +4721,7 @@ final class DevSweepStore: ObservableObject {
                     self.recordCleanupWarning("部分常用项目未能清理：\n\(details)")
                     self.statusMessage = "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败"
                 }
+                self.statusMessage += report.skipNotice
                 completion?(report)
             }
         }
@@ -4790,6 +4823,7 @@ final class DevSweepStore: ObservableObject {
                         ? "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败；Docker 或工具资源请查看错误详情"
                         : "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败"
                 }
+                self.statusMessage += report.skipNotice
                 completion?(report)
                 if report.removed.contains(where: { $0.kind == .simulatorDevice || $0.kind == .simulatorRuntime }) {
                     let warnings = self.cleanupWarnings

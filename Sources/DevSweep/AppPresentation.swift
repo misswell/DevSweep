@@ -447,6 +447,9 @@ final class AutoCleanupScheduler: ObservableObject {
         } else if !emptyTrashRequested {
             parts.append("仅扫描")
         }
+        if summary.skippedCount > 0 {
+            parts.append("已跳过 \(summary.skippedCount) 项")
+        }
         if summary.failureCount > 0 {
             parts.append("清理失败 \(summary.failureCount) 项")
         }

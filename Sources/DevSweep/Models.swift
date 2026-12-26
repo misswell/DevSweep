@@ -21,11 +21,12 @@ enum CleanupKind: String, Hashable {
     case temporaryCache
     case temporaryArtifact
     case temporaryWorkspace
+    case acceptanceArtifact
 
     /// 该类型的条目体积不可测量（或与「能不能删」无关），不参与 1 MB 门槛过滤。
     var isSizeAgnostic: Bool {
         switch self {
-        case .timeMachineSnapshot, .temporaryCache, .temporaryArtifact, .simulatorRuntime:
+        case .timeMachineSnapshot, .acceptanceArtifact, .temporaryCache, .temporaryArtifact, .simulatorRuntime:
             return true
         case .trash, .trashContents, .simulatorDevice,
              .dockerPrune, .toolCommand, .requestLogTrim, .temporaryWorkspace:
@@ -35,7 +36,7 @@ enum CleanupKind: String, Hashable {
 
     var isNonRecoverable: Bool {
         switch self {
-        case .trash, .temporaryCache, .temporaryArtifact, .temporaryWorkspace:
+        case .trash, .acceptanceArtifact, .temporaryCache, .temporaryArtifact, .temporaryWorkspace:
             return false
         case .simulatorDevice, .simulatorRuntime, .dockerPrune, .toolCommand,
              .requestLogTrim, .timeMachineSnapshot:
@@ -200,6 +201,7 @@ struct CacheItem: Identifiable, Hashable {
     var simulatorAdvice: SimulatorAdvice?
     var runtimeInfo: SimulatorRuntimeInfo?
     var projectRoot: URL? = nil
+    var acceptanceArtifact: AcceptanceArtifact?
     var isSelected: Bool
     let recommendedAtScan: Bool
 
@@ -285,7 +287,7 @@ struct CleanupSelection {
     static func isBatchSelectable(_ item: CacheItem) -> Bool {
         guard item.risk != .manual else { return false }
         switch item.kind {
-        case .trash, .temporaryCache:
+        case .trash, .temporaryCache, .acceptanceArtifact:
             return true
         case .simulatorDevice, .simulatorRuntime, .trashContents:
             return false
@@ -494,6 +496,7 @@ struct QuickCleanEntry: Codable, Hashable, Identifiable {
         case updateArchive
         case cargoBuildFile
         case temporaryCache
+        case acceptanceArtifact
         case simulatorDevice
         case manual
     }
@@ -513,7 +516,11 @@ struct QuickCleanEntry: Codable, Hashable, Identifiable {
 
     var isUpdateArchive: Bool { targetKind == .updateArchive }
     var isCargoBuildFile: Bool { targetKind == .cargoBuildFile }
-    var allowsRegularFile: Bool { isUpdateArchive || isCargoBuildFile }
+    var acceptanceKind: AcceptanceArtifact.Kind? {
+        guard targetKind == .acceptanceArtifact, exactPath == true, let identifier else { return nil }
+        return AcceptanceArtifact.Kind(rawValue: identifier)
+    }
+    var allowsRegularFile: Bool { isUpdateArchive || isCargoBuildFile || acceptanceKind?.isFile == true }
     var isSimulator: Bool { targetKind == .simulatorDevice }
     var isManual: Bool { targetKind == .manual }
     var isAutomatic: Bool { !isSimulator && !isManual }
@@ -658,6 +665,12 @@ struct TransientNotice: Equatable, Identifiable {
 struct CleanupReport {
     let removed: [CacheItem]
     let failures: [(CacheItem, String)]
+    var skipped: [(CacheItem, String)] = []
+
+    var skipNotice: String {
+        guard let first = skipped.first else { return "" }
+        return "，跳过 \(skipped.count) 项（\(first.1)）"
+    }
 }
 
 enum ScanIssueKind: String, Hashable {
