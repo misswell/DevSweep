@@ -35,7 +35,7 @@ enum XcodeStorageCategory: String, CaseIterable, Hashable {
         case .xcodeCaches: return "Xcode 缓存"
         case .simulatorLogsCaches: return "模拟器日志/缓存"
         case .swiftUIPreviews: return "SwiftUI 预览"
-        case .simulatorDevices: return "模拟器设备（清空数据）"
+        case .simulatorDevices: return "模拟器设备"
         case .unavailableSimulators: return "不可用模拟器"
         case .deviceSupport: return "iOS DeviceSupport"
         case .deviceLogs: return "设备日志"
@@ -50,19 +50,19 @@ enum XcodeStorageCategory: String, CaseIterable, Hashable {
     /// 参考实现的简短说明，直接作为行副标题。
     var subtitle: String {
         switch self {
-        case .derivedData: return "编译产物与索引（需要时会重建）"
+        case .derivedData: return "编译产物、索引和 XCTest 临时克隆（需要时会重建）"
         case .xcodeCaches: return "Xcode 缓存（可能触发少量重建或下载）"
         case .simulatorLogsCaches: return "模拟器日志/缓存（影响较小）"
         case .swiftUIPreviews: return "SwiftUI 预览数据"
-        case .simulatorDevices: return "清空模拟器 App 和数据（不删除 Runtime）"
-        case .unavailableSimulators: return "Runtime 已不可用的模拟器设备"
+        case .simulatorDevices: return "删除整台设备和其中的数据，保留运行时。请展开逐台确认。"
+        case .unavailableSimulators: return "包括缺少运行时的设备和未登记目录。未登记目录只展示。"
         case .deviceSupport: return "真机符号文件（连接设备时会重建）"
         case .deviceLogs: return "真机诊断日志与崩溃记录"
         case .xcodeProducts: return "Xcode 本地缓存的构建产物"
         case .archives: return "归档（删后无法导出/符号化旧版本）"
         case .xcodeLogs: return "Xcode 活动日志（历史记录会被删除）"
         case .swiftPM: return "SwiftPM 依赖缓存（可能需要重新拉取或重建）"
-        case .runtimes: return "iOS/watchOS/tvOS/visionOS Runtime（删除后可重新下载）"
+        case .runtimes: return "保留各平台最新版本和仍有关联设备的运行时。"
         }
     }
 
@@ -87,55 +87,24 @@ enum XcodeStorageCategory: String, CaseIterable, Hashable {
         risk == .safe
     }
 
-    /// 是否允许参与「一键清理 / 定时清理」。模拟器设备清空、Runtime、归档、
-    /// 不可用模拟器、DeviceSupport 在参考实现里都不允许自动清理。
-    /// 是否允许参与「一键清理 / 定时清理」。
-    ///
-    /// 对齐参考实现（XcodeCacheCleaner 的 `allowsAutomaticClean`）：
-    /// - 可重建的文件/日志类缓存允许；
-    /// - Runtime 不在一键清理里（但可在本页逐条勾选删除）——参考实现给 runtimes 的
-    ///   `includedInOneTapClean` 是 true、`allowsAutomaticClean` 是 false，这里保持
-    ///   「不参与自动/定时清理」，避免无人值守时把系统镜像删掉；
-    /// - 归档、DeviceSupport、模拟器设备清空一律手动；
-    /// - 不可用模拟器在参考实现里允许（includedInOneTapClean: true），但它仍然
-    ///   必须逐项勾选，所以这里保持允许，只是默认不勾选。
-    var allowsAutomaticClean: Bool {
+    var requiresIndividualChoice: Bool {
         switch self {
-        case .derivedData, .xcodeCaches, .simulatorLogsCaches, .swiftUIPreviews,
-             .deviceLogs, .xcodeProducts, .xcodeLogs, .swiftPM, .unavailableSimulators:
-            return true
-        case .simulatorDevices, .deviceSupport, .archives, .runtimes:
-            return false
+        case .simulatorDevices, .unavailableSimulators, .runtimes, .archives, .deviceSupport: return true
+        default: return false
         }
     }
 
-    /// 分类开关的默认状态，对齐参考实现的 `includedInOneTapClean`：
-    /// DerivedData / Xcode 缓存 / 模拟器日志缓存 / SwiftUI 预览 / 不可用模拟器 /
-    /// 模拟器 Runtime 默认打开；归档、DeviceSupport、设备数据、设备日志、产品缓存、
-    /// Xcode 日志、SwiftPM 缓存默认关闭。
-    ///
-    /// 注意「开关打开」不等于「会被删除」：真正删除时还要过 `allowsAutomaticClean`
-    /// 和逐条勾选（Runtime、不可用模拟器都必须逐项确认）。
+    var allowsAutomaticClean: Bool { isRebuildable }
+
     var defaultSwitchOn: Bool {
         switch self {
-        case .derivedData, .xcodeCaches, .simulatorLogsCaches, .swiftUIPreviews,
-             .unavailableSimulators, .runtimes:
-            return true
-        case .simulatorDevices, .deviceSupport, .deviceLogs, .xcodeProducts,
-             .archives, .xcodeLogs, .swiftPM:
-            return false
+        case .derivedData, .xcodeCaches, .simulatorLogsCaches, .swiftUIPreviews: return true
+        default: return false
         }
     }
 
-    /// 该分类的条目能否用普通文件删除（走废纸篓）。
-    /// 模拟器设备与 Runtime 只能通过 `simctl` 管理，不能直接整目录删除。
     var usesDirectFileDeletion: Bool {
-        switch self {
-        case .simulatorDevices, .runtimes:
-            return false
-        default:
-            return true
-        }
+        self != .simulatorDevices && self != .unavailableSimulators && self != .runtimes
     }
 
     /// 是否是由清单（simctl / Runtime 列表）注入的条目，而非文件系统扫描结果。
@@ -229,6 +198,10 @@ enum XcodeStorageRisk {
     }
 
     private static func coreSimulatorRisk(for item: CacheItem) -> RiskLevel {
+        if item.kind == .simulatorRuntime { return item.risk }
+        if item.kind == .simulatorDevice {
+            return item.simulatorAdvice == .unavailable ? .review : .manual
+        }
         // 只看名称 + 去掉 `CoreSimulator` 前缀后的路径尾部：完整路径里必然含有
         // “CoreSimulator” 组件，直接用整串会让 `cache`/`log` 关键词误命中。
         let scoped = (item.name + " " + XcodeStorageClassifier.coreSimulatorPathTail(for: item))
@@ -461,13 +434,12 @@ struct XcodeStorageSummary: Equatable {
         self.archivesBytes = classified.bytes(for: .archives)
         self.xcodeLogBytes = classified.bytes(for: .xcodeLogs)
         self.swiftPMBytes = classified.bytes(for: .swiftPM)
-        let manualExtra = classified.bytes(for: .runtimes)
 
         self.rebuildableBytes = classified.rebuildableBytes
         self.reviewBytes = classified.reviewBytes
-        self.manualBytes = classified.manualBytes + manualExtra
+        self.manualBytes = classified.manualBytes
         self.totalBytes = classified.rebuildableBytes + classified.reviewBytes
-            + classified.manualBytes + manualExtra
+            + classified.manualBytes
             + sortedRuntimes.reduce(0) { $0 + max(0, $1.sizeBytes) }
         self.diskTotalBytes = diskTotalBytes
         self.diskAvailableBytes = diskAvailableBytes
@@ -514,7 +486,7 @@ struct XcodeStorageSummary: Equatable {
     static func xcodeStorageItems(from items: [CacheItem]) -> [CacheItem] {
         var seen = Set<String>()
         var result: [CacheItem] = []
-        for item in items where XcodeStorageRisk.isXcodeStorageItem(item) {
+        for item in items where item.kind != .simulatorRuntime && XcodeStorageRisk.isXcodeStorageItem(item) {
             let key = item.path.standardizedFileURL.path
             guard seen.insert(key).inserted else { continue }
             result.append(item)
@@ -559,6 +531,14 @@ enum XcodeStorageClassifier {
             return .archives
         }
 
+        // 设备名是用户可编辑文本，不能用 “Cache” 等名称推断可重建性。
+        if item.kind == .simulatorRuntime { return .runtimes }
+        if item.kind == .simulatorDevice {
+            if item.simulatorAdvice == .unavailable || item.name.hasPrefix("未登记模拟器目录 · ") {
+                return .unavailableSimulators
+            }
+            return .simulatorDevices
+        }
         // 名称权重最高：先看名称，避免 `~/Library/Logs/...` 这类路径组件
         // （System Logs）先把普通缓存误判成「Xcode 日志」。
         let nameStatement = item.name.lowercased()
@@ -739,7 +719,7 @@ struct XcodeStorageSnapshot: Equatable {
             var result = Classified()
             var seen = Set<String>()
             seen.reserveCapacity(items.count)
-            for item in items where XcodeStorageRisk.isXcodeStorageItem(item) {
+            for item in items where item.kind != .simulatorRuntime && XcodeStorageRisk.isXcodeStorageItem(item) {
                 // CacheItem.path 在 makeItem 里已标准化，这里只做字符串比较去重。
                 guard seen.insert(item.path.path).inserted else { continue }
                 let size = max(0, item.size)
@@ -964,7 +944,7 @@ enum XcodeLaunchPreflight {
         .derivedData,
         .runtimes,
         .deviceSupport,
-        .simulatorDevices,
+        .simulatorDevices, .unavailableSimulators,
         .simulatorLogsCaches
     ]
 
@@ -1002,12 +982,15 @@ enum XcodeLaunchPreflight {
                 return .warn("Xcode 正在运行（\(detail.isEmpty ? "进程占用中" : detail)），"
                     + "目标包含 DerivedData / Runtime / DeviceSupport / 模拟器相关项。"
                     + "建议先退出 Xcode 并关闭模拟器；Xcode 持有部分文件时删除可能失败，"
-                    + "但仍允许执行，不会造成不可恢复的数据损坏。")
+                    + "继续前请核对将删除的项目。")
             }
             return .warn("Xcode 正在运行（\(detail.isEmpty ? "进程占用中" : detail)），"
                 + "建议先退出 Xcode 再清理，避免它立刻重建缓存、白费这次清理。仍允许执行。")
 
         case .unknown:
+            if !categories.isDisjoint(with: [.runtimes, .simulatorDevices, .unavailableSimulators]) {
+                return .block("无法确认构建或测试状态，已保护模拟器和运行时，请重新检测。")
+            }
             return .warn("无法确认 Xcode、构建或测试状态。为避免破坏正在进行的任务，"
                 + "建议先确认没有构建/测试在运行；本次仍允许执行，但请谨慎。")
 

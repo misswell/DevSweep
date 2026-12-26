@@ -184,7 +184,9 @@ struct CacheScanner {
             collector: &collector,
             progress: progress
         )
-        items += simulatorItems(home: home, collector: &collector, progress: progress)
+        let deviceRoot = home.appendingPathComponent("Library/Developer/CoreSimulator/Devices")
+        let inventory = fileManager.fileExists(atPath: deviceRoot.path) ? SimulatorInventory.read() : nil
+        items += simulatorItems(home: home, inventory: inventory, collector: &collector, progress: progress)
 
         // 模拟器 Runtime 不是普通文件缓存：必须通过 `simctl runtime delete`
         // 删除，直接删目录会让 CoreSimulator 登记与实际磁盘脱节。
@@ -197,6 +199,7 @@ struct CacheScanner {
         ))
         items += simulatorRuntimeItems(
             runtimeLister: simulatorRuntimeLister,
+            inventory: inventory,
             home: home,
             collector: &collector
         )
@@ -1779,76 +1782,23 @@ struct CacheScanner {
         return items
     }
 
-    private static func simulatorItems(
+    static func simulatorItems(
         home: URL,
+        inventory: SimulatorInventory?,
         collector: inout ScanCollector,
         progress: @escaping (ScanProgress) -> Void
     ) -> [CacheItem] {
-        let devicesRoot = home.appendingPathComponent("Library/Developer/CoreSimulator/Devices")
-        guard fileManager.fileExists(atPath: devicesRoot.path) else { return [] }
-
-        guard let output = run(executable: "/usr/bin/xcrun", arguments: ["simctl", "list", "devices", "-j"]),
-              output.status == 0,
-              let object = try? JSONSerialization.jsonObject(with: output.stdout) as? [String: Any],
-              let devicesByRuntime = object["devices"] as? [String: [[String: Any]]] else {
-            collector.skipped(devicesRoot, reason: "无法运行 xcrun simctl，已显示未登记设备目录但不会自动删除", kind: .unavailable)
-            return orphanSimulatorItems(
-                devicesRoot: devicesRoot,
-                knownIdentifiers: [],
-                manualOnly: true,
-                collector: &collector,
-                progress: progress
-            )
+        let root = home.appendingPathComponent("Library/Developer/CoreSimulator/Devices")
+        guard fileManager.fileExists(atPath: root.path) else { return [] }
+        if inventory == nil {
+            collector.skipped(root, reason: "无法核实 simctl 设备清单，本次仅展示占用", kind: .unavailable)
         }
-
-        var items: [CacheItem] = []
-        var knownIdentifiers = Set<String>()
-        for runtime in devicesByRuntime.keys.sorted() {
-            guard let devices = devicesByRuntime[runtime] else { continue }
-            for device in devices.sorted(by: { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }) {
-                guard let udid = device["udid"] as? String,
-                      let name = device["name"] as? String else { continue }
-                knownIdentifiers.insert(udid)
-                let path = devicesRoot.appendingPathComponent(udid)
-                let reportedSize = (device["dataPathSize"] as? NSNumber)?.int64Value ?? 0
-                let measurement = StorageMeasurementService.measure(path)
-                let size = max(measurement.allocatedBytes, reportedSize)
-                guard size >= minimumItemSize else { continue }
-                let state = device["state"] as? String ?? "Unknown"
-                let isAvailable = device["isAvailable"] as? Bool ?? true
-                let risk: RiskLevel = state == "Booted" ? .manual : .review
-                let note: String
-                if state == "Booted" {
-                    note = "设备正在运行，请先关机"
-                } else if isAvailable {
-                    note = "通过 simctl 删除，保持设备登记一致"
-                } else {
-                    note = "不可用设备，可通过 simctl 移除"
-                }
-                items.append(CacheItem(
-                    category: "CoreSimulator",
-                    name: "\(name) · \(state)",
-                    path: path,
-                    size: size,
-                    sizeWarning: reportedSize >= measurement.allocatedBytes ? nil : measurement.warning,
-                    details: "\(displayRuntime(runtime)) · \(udid)",
-                    risk: risk,
-                    kind: .simulatorDevice,
-                    identifier: udid,
-                    note: note,
-                    isSelected: !isAvailable && state != "Booted"
-                ))
-            }
-        }
-
-        items += orphanSimulatorItems(
-            devicesRoot: devicesRoot,
-            knownIdentifiers: knownIdentifiers,
-            manualOnly: false,
-            collector: &collector,
-            progress: progress
+        let registered = inventory?.items(home: home) ?? []
+        let ids = Set(registered.compactMap { $0.identifier?.uppercased() })
+        return registered + orphanSimulatorItems(
+            devicesRoot: root, knownIdentifiers: ids, manualOnly: inventory == nil,
+            collector: &collector, progress: progress
         )
-        return items
     }
 
     private static func orphanSimulatorItems(
@@ -1862,7 +1812,7 @@ struct CacheScanner {
         var items: [CacheItem] = []
         for child in children {
             let udid = child.lastPathComponent
-            guard UUID(uuidString: udid) != nil, !knownIdentifiers.contains(udid) else { continue }
+            guard UUID(uuidString: udid) != nil, !knownIdentifiers.contains(udid.uppercased()) else { continue }
             let measurement = StorageMeasurementService.measure(child)
             guard measurement.allocatedBytes >= minimumItemSize else { continue }
             items.append(CacheItem(
@@ -1888,10 +1838,11 @@ struct CacheScanner {
     /// - 只有 `simctl runtime delete` 能删除，条目只用于展示与选择，删除动作由
     ///   `SimulatorRuntimeDeleting` 负责；
     /// - `deletable == false`、或属于「每平台保留最新」的系统内置运行时永远不可勾选；
-    /// - 旧版本默认勾选，最新版本默认不勾选，避免一键清理把唯一可用的 Runtime 删掉；
+    /// - 仅允许逐项确认已核实没有关联设备的旧版本；
     /// - 体积来自 simctl 报告的 disk image 大小，不再 du 挂载点（只读挂载会重复计算）。
     static func simulatorRuntimeItems(
         runtimeLister: SimulatorRuntimeListing,
+        inventory: SimulatorInventory? = nil,
         home: URL,
         collector: inout ScanCollector
     ) -> [CacheItem] {
@@ -1921,35 +1872,40 @@ struct CacheScanner {
         for runtime in runtimes {
             let platform = SimulatorRuntimeCleaner.platformTitle(runtime.platformIdentifier)
             let displayVersion = runtime.displayVersion
-            let risk: RiskLevel
-            let note: String
-            let statusTitle: String
-            let isSelected: Bool
-            if removable.contains(runtime.identifier) {
-                risk = .review
-                note = "较旧的 Runtime：删除后需要时重新下载；仍在用它的模拟器设备会变得不可用，且不能从废纸篓恢复"
-                statusTitle = "可删除"
-                // 不可恢复的系统镜像不默认勾选：让用户看清版本与影响后自己决定。
-                isSelected = false
-            } else if kept.contains(runtime.identifier) || runtime.deletable != false {
-                risk = .review
-                note = "该平台最新的 Runtime：保留它才能运行模拟器；删除后需要重新下载系统镜像"
-                statusTitle = "保留最新"
-                isSelected = false
-            } else {
-                risk = .manual
-                note = "simctl 标记为不可移除，不能自动清理"
-                statusTitle = "不可移除"
-                isSelected = false
+            let related = runtime.runtimeIdentifier.flatMap { id -> [SimulatorInventory.Device]? in
+                guard !id.isEmpty, let inventory else { return nil }
+                return inventory.devices[id]
             }
-            let blocked = blockedReason[runtime.identifier].map { "（\($0)）" } ?? ""
+            let impact: String
+            if let related {
+                let names = related.prefix(3).map(\.name).joined(separator: "、")
+                impact = related.isEmpty ? "未关联设备" : "关联 \(related.count) 台设备（\(names)\(related.count > 3 ? "等" : "")）"
+            } else {
+                impact = "无法核实关联设备"
+            }
+            let statusTitle: String
+            let note: String
+            let allowed = removable.contains(runtime.identifier) && related?.isEmpty == true
+            if kept.contains(runtime.identifier) {
+                statusTitle = "保留最新"
+                note = "保留该平台最新运行时。"
+            } else if let reason = blockedReason[runtime.identifier] {
+                statusTitle = "不可移除"
+                note = reason
+            } else if !allowed {
+                statusTitle = related == nil ? "暂不可删" : "设备依赖 · 保留"
+                note = related == nil ? "请重新扫描后再检查。" : "请先确认关联设备是否还需要，移除设备后再扫描。"
+            } else {
+                statusTitle = "旧版本 · 可确认"
+                note = "删除后无法从废纸篓恢复，后续测试该系统需重新安装运行时。"
+            }
             // 只读挂载点（/Library/Developer/CoreSimulator/Volumes/...）不是可清理
             // 路径：删除逻辑只认 identifier，这个 URL 只用于展示与白名单匹配，
             // 因此按挂载点存在与否选择，避免拿裸 identifier 伪装成本地路径。
             let displayPath = runtime.mountPath
                 ?? runtime.parentMountPath
                 ?? "/Library/Developer/CoreSimulator/Volumes/\(runtime.displayVersion)"
-            items.append(CacheItem(
+            var item = CacheItem(
                 category: "CoreSimulator",
                 name: "Runtime \(displayVersion) · \(platform)",
                 path: URL(fileURLWithPath: displayPath),
@@ -1958,13 +1914,15 @@ struct CacheScanner {
                 details: [runtime.build.map { "build \($0)" }, runtime.identifier]
                     .compactMap { $0 }
                     .joined(separator: " · "),
-                risk: risk,
+                risk: allowed ? .review : .manual,
                 kind: .simulatorRuntime,
                 identifier: runtime.identifier,
-                note: note + blocked,
+                note: impact + "。" + note,
                 statusTitle: statusTitle,
-                isSelected: isSelected
-            ))
+                isSelected: false
+            )
+            item.runtimeInfo = runtime
+            items.append(item)
         }
         return items
     }
@@ -3163,10 +3121,6 @@ struct CacheScanner {
         return nil
     }
 
-    private static func displayRuntime(_ runtime: String) -> String {
-        runtime.replacingOccurrences(of: "com.apple.CoreSimulator.SimRuntime.", with: "")
-    }
-
     fileprivate static func run(executable: String, arguments: [String]) -> ProcessOutput? {
         ProcessRunner.run(
             executable: URL(fileURLWithPath: executable),
@@ -3806,7 +3760,7 @@ final class DevSweepStore: ObservableObject {
                 guard let self else { return }
                 self.applyScanResult(report, refreshQuickClean: refreshQuickClean)
                 self.isScanning = false
-                self.statusMessage = "已扫描 \(report.items.count) 项，已自动选择安全项目，耗时 \(String(format: "%.1f", report.duration)) 秒"
+                self.statusMessage = "已扫描 \(report.items.count) 项，已选 \(self.selectedCleanupItems.count) 项，耗时 \(String(format: "%.1f", report.duration)) 秒"
                 completion?()
             }
         }
@@ -3916,15 +3870,37 @@ final class DevSweepStore: ObservableObject {
     /// 传入的 ids 由调用方决定（通常是「当前显示」的条目），过滤不影响这里的语义。
     func setSelected(ids: Set<UUID>, selected: Bool) {
         var didChange = false
+        var updated = items
         for index in items.indices where ids.contains(items[index].id) {
             let item = items[index]
             let isAllowed = selected ? CleanupSelection.isBatchSelectable(item) : item.risk != .manual
             guard isAllowed, item.isSelected != selected else { continue }
-            items[index].isSelected = selected
+            updated[index].isSelected = selected
             selectionStates[SelectionMemory.key(for: items[index].path)] = selected
             didChange = true
         }
-        if didChange { persistSelectionStates() }
+        if didChange {
+            items = updated
+            persistSelectionStates()
+        }
+    }
+
+    /// Replace only this page's selection, including filtered-out rows, in one publish.
+    func selectRecommended(in scope: [CacheItem]) {
+        let ids = Set(scope.map(\.id))
+        var updated = items
+        var changed = false
+        for index in updated.indices where ids.contains(updated[index].id) {
+            let wanted = updated[index].isRecommendedCache
+            guard wanted != updated[index].isSelected else { continue }
+            updated[index].isSelected = wanted
+            selectionStates[SelectionMemory.key(for: updated[index].path)] = wanted
+            changed = true
+        }
+        if changed {
+            items = updated
+            persistSelectionStates()
+        }
     }
 
     /// 「全选/取消当前显示」：只作用于传入的可见条目，其余条目保持不变。
@@ -4581,6 +4557,7 @@ final class DevSweepStore: ObservableObject {
                 } else {
                     self.statusMessage = "已删除模拟器设备，不能从废纸篓恢复；收藏保留并标记失效"
                     self.showTransientNotice("已删除模拟器设备")
+                    if self.lastReport != nil { self.scan() }
                 }
             }
         }
@@ -4685,13 +4662,19 @@ final class DevSweepStore: ObservableObject {
     /// 显式逐项清理入口（Xcode 空间）：用户已经在展开列表里单独确认了某一项，
     /// 因此允许 manual 条目进入执行；白名单、FileIdentity、路径和删除安全规则
     /// 仍由 DeletionValidator 与 CacheCleaner 逐项复核。
-    func cleanExplicitItems(ids: Set<UUID>) {
-        cleanItems(ids: ids, allowManual: true)
+    func cleanExplicitItems(ids: Set<UUID>, completion: ((CleanupReport) -> Void)? = nil) {
+        cleanItems(ids: ids, allowManual: true, completion: completion)
     }
 
-    private func cleanItems(ids: Set<UUID>, allowManual: Bool) {
-        let selected = items.filter { ids.contains($0.id) && (allowManual || $0.risk != .manual) }
-        guard !selected.isEmpty, !isCleaning else { return }
+    private func cleanItems(ids: Set<UUID>, allowManual: Bool, completion: ((CleanupReport) -> Void)? = nil) {
+        let selected = items.filter { item in
+            guard ids.contains(item.id) else { return false }
+            if item.kind == .simulatorRuntime || item.kind == .simulatorDevice {
+                return item.canChooseInXcode && (allowManual || ids.count == 1)
+            }
+            return allowManual ? item.canChooseInXcode : item.risk != .manual
+        }
+        guard !selected.isEmpty, !isCleaning, !isScanning else { return }
         isCleaning = true
         clearError()
         let includesDocker = selected.contains { $0.kind == .dockerPrune }
@@ -4741,6 +4724,12 @@ final class DevSweepStore: ObservableObject {
                     self.statusMessage = includesDocker
                         ? "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败；Docker 或工具资源请查看错误详情"
                         : "已处理 \(report.removed.count) 项，\(report.failures.count) 项失败"
+                }
+                completion?(report)
+                if report.removed.contains(where: { $0.kind == .simulatorDevice || $0.kind == .simulatorRuntime }) {
+                    let warnings = self.cleanupWarnings
+                    self.scan()
+                    self.cleanupWarnings = warnings
                 }
             }
         }

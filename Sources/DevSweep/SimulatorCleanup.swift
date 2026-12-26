@@ -24,12 +24,15 @@ struct SimulatorRuntimeLister: SimulatorRuntimeListing {
     }
 }
 
-enum SimulatorCleanupError: LocalizedError {
+enum SimulatorCleanupError: LocalizedError, Equatable {
     case unavailable
     case missing
     case active
     case buildOrTestRunning
     case invalidTarget
+    case deleteFailed
+    case verificationUnavailable
+    case stillPresent
 
     var errorDescription: String? {
         switch self {
@@ -38,6 +41,9 @@ enum SimulatorCleanupError: LocalizedError {
         case .active: return "设备未关机，已跳过；请先在后台进程页关闭模拟器"
         case .buildOrTestRunning: return "检测到构建或测试正在运行，已跳过模拟器设备"
         case .invalidTarget: return "模拟器 UDID、目录或设备身份不匹配，已拒绝删除"
+        case .deleteFailed: return "simctl delete 执行失败，未确认设备已移除；请刷新列表后检查"
+        case .verificationUnavailable: return "删除后无法读取 simctl 列表，未确认设备已移除；请刷新列表后检查"
+        case .stillPresent: return "删除后设备仍存在于 simctl 登记列表，未确认清理完成；请刷新列表后检查"
         }
     }
 }
@@ -63,17 +69,11 @@ struct SimulatorCleanupExecutor: SimulatorCleanupInspecting, SimulatorCleanupExe
     }
 
     func devices() throws -> [SimulatorCleanupDevice] {
-        struct List: Decodable { let devices: [String: [SimulatorCleanupDevice]] }
         let output = try command("/usr/bin/xcrun", ["simctl", "list", "devices", "--json"])
-        guard let list = try? JSONDecoder().decode(List.self, from: output.stdout) else {
-            throw SimulatorCleanupError.unavailable
+        guard let list = SimulatorInventory.decode(output.stdout) else { throw SimulatorCleanupError.unavailable }
+        return list.devices.values.joined().map {
+            SimulatorCleanupDevice(udid: $0.udid, name: $0.name, state: $0.state, dataPath: $0.dataPath)
         }
-        let devices = list.devices.values.flatMap { $0 }
-        guard devices.allSatisfy({ UUID(uuidString: $0.udid) != nil }),
-              Set(devices.map(\.udid)).count == devices.count else {
-            throw SimulatorCleanupError.unavailable
-        }
-        return devices
     }
 
     func activityProtection() throws -> String? {
@@ -82,18 +82,11 @@ struct SimulatorCleanupExecutor: SimulatorCleanupInspecting, SimulatorCleanupExe
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw SimulatorCleanupError.unavailable
         }
-        for line in text.split(whereSeparator: \.isNewline) {
-            let fields = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
-            guard fields.count == 2, let pid = Int32(fields[0]), pid > 0 else {
-                throw SimulatorCleanupError.unavailable
-            }
-            let name = URL(fileURLWithPath: String(fields[1])).lastPathComponent.lowercased()
-            if name == "xcodebuild" || name == "xctest" || name == "xctestagent"
-                || name.contains("xctrunner") || name == "swift-test" {
-                return SimulatorCleanupError.buildOrTestRunning.localizedDescription
-            }
+        switch XcodeActivityInspector.runningActivity(processList: text) {
+        case .unknown: throw SimulatorCleanupError.unavailable
+        case .buildOrTestRunning: return SimulatorCleanupError.buildOrTestRunning.localizedDescription
+        case .idle, .xcodeRunning: return nil
         }
-        return nil
     }
 
     func delete(_ item: CacheItem, context: DeletionContext) throws {
@@ -101,21 +94,48 @@ struct SimulatorCleanupExecutor: SimulatorCleanupInspecting, SimulatorCleanupExe
               Self.matches(path: item.path, udid: item.identifier, home: context.home),
               let udid = item.identifier else { throw SimulatorCleanupError.invalidTarget }
         try DeletionValidator.validate(item: item, context: context)
-        guard !context.whitelistedPaths.contains(where: {
-            XCTestDeviceLocator.isInside($0, of: item.path)
-        }) else { throw DeletionValidationError.whitelisted }
+        guard !PathWhitelist.overlaps(item.path, protectedPaths: context.whitelistedPaths) else {
+            throw DeletionValidationError.whitelisted
+        }
         guard try activityProtection() == nil else { throw SimulatorCleanupError.buildOrTestRunning }
         guard let device = try devices().first(where: { $0.udid == udid }) else {
             throw SimulatorCleanupError.missing
         }
         guard device.state == "Shutdown" else { throw SimulatorCleanupError.active }
-        if let dataPath = device.dataPath,
-           URL(fileURLWithPath: dataPath).standardizedFileURL.path != item.path.appendingPathComponent("data").standardizedFileURL.path {
+        guard let dataPath = device.dataPath,
+              Self.hasExpectedDataDirectory(dataPath, devicePath: item.path) else {
             throw SimulatorCleanupError.invalidTarget
         }
         // The dialog may have stayed open for minutes; validate immediately before deletion.
         try DeletionValidator.validate(item: item, context: context)
-        _ = try command("/usr/bin/xcrun", ["simctl", "delete", udid])
+        let result = runner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
+            arguments: ["simctl", "delete", udid],
+            environment: nil,
+            timeout: 30
+        )
+        guard let result, !result.timedOut, result.status == 0 else {
+            throw SimulatorCleanupError.deleteFailed
+        }
+        try verifyDeletion(udid: udid)
+    }
+
+    static func hasExpectedDataDirectory(_ dataPath: String?, devicePath: URL) -> Bool {
+        let expected = devicePath.standardizedFileURL.appendingPathComponent("data")
+        return dataPath == expected.path && DependencyFile.isDirectory(expected)
+            && DependencyFile.hasUnredirectedPath(expected)
+    }
+
+    private func verifyDeletion(udid: String) throws {
+        let remaining: [SimulatorCleanupDevice]
+        do {
+            remaining = try devices()
+        } catch {
+            throw SimulatorCleanupError.verificationUnavailable
+        }
+        guard !remaining.contains(where: { UUID(uuidString: $0.udid) == UUID(uuidString: udid) }) else {
+            throw SimulatorCleanupError.stillPresent
+        }
     }
 
     private func command(_ executable: String, _ arguments: [String]) throws -> ProcessResult {
@@ -146,7 +166,7 @@ struct SimulatorRuntimeDeletingExecutor: SimulatorRuntimeDeleting {
     /// 删除后等待 CoreSimulator 真正卸载镜像的最长时间；超时才算失败。
     var verificationTimeout: TimeInterval = 120
     var pollInterval: TimeInterval = 2
-    var sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    var sleep: @Sendable (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
 
     func delete(_ item: CacheItem, context: DeletionContext) throws {
         guard item.kind == .simulatorRuntime,
@@ -169,16 +189,10 @@ struct SimulatorRuntimeDeletingExecutor: SimulatorRuntimeDeleting {
             return
         }
         let label = current.displayName
-        // 只有「明确不可删除」才直接拒绝：simctl 标记不可移除、或落在保护根目录下。
-        if let reason = SimulatorRuntimeCleaner.removalCandidates(installed)
-            .first(where: { $0.runtime.identifier == identifier })?.blockReason,
-           !(SimulatorRuntimeCleaner.removalCandidates(installed)
-                .first(where: { $0.runtime.identifier == identifier })?.isLatest ?? false) {
-            throw SimulatorRuntimeLookupError.stillProtected(runtime: label, reason: reason)
+        let paths = [current.mountPath, current.parentMountPath].compactMap { $0 }.map { URL(fileURLWithPath: $0) } + [item.path]
+        for path in paths where PathWhitelist.overlaps(path, protectedPaths: context.whitelistedPaths) {
+            throw DeletionValidationError.whitelisted
         }
-
-        // 用户可能明确选择删掉某平台的唯一版本。允许，但要在结果里说清楚：
-        // 该平台将没有可用模拟器（而不是静默删掉让人下次开机才发现）。
         let siblings = installed.filter {
             SimulatorRuntimeCleaner.platformTitle($0.platformIdentifier)
                 == SimulatorRuntimeCleaner.platformTitle(current.platformIdentifier)
@@ -187,6 +201,10 @@ struct SimulatorRuntimeDeletingExecutor: SimulatorRuntimeDeleting {
             throw SimulatorRuntimeLookupError.lastRuntimeOfPlatform(runtime: label)
         }
 
+        if let reason = SimulatorRuntimeCleaner.removalCandidates(installed)
+            .first(where: { $0.runtime.identifier == identifier })?.blockReason {
+            throw SimulatorRuntimeLookupError.stillProtected(runtime: label, reason: reason)
+        }
         let outcome = SimulatorRuntimeCleaner.delete(
             identifiers: [identifier],
             runner: runner,

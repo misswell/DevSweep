@@ -15,6 +15,7 @@ import Foundation
 // 2. 删除后轮询 `simctl runtime list` 验证，超时未消失即视为失败，并报告 remaining；
 // 3. 失败逐条可读，不吞掉部分失败；设备失败与运行时失败不混在一起；
 // 4. 无法解析输出时返回 nil / 抛错，绝不默认当作「没有运行时」或「删除成功」。
+// 5. 删除前重查 Xcode 构建/测试活动和关联注册设备；无法确认或仍有设备时保留并说明。
 
 /// `simctl runtime list -j` 中的单个运行时。
 ///
@@ -500,6 +501,9 @@ enum SimulatorRuntimeCommand {
     /// `simctl runtime delete <identifier>`。只接受运行时 identifier，不接受设备 UDID。
     static func deleteArguments(_ id: String) -> [String] { ["runtime", "delete", id] }
 
+    /// 删除 Runtime 前读取所有 Runtime 下注册的模拟器设备。
+    static func deviceListArguments() -> [String] { ["list", "devices", "--json"] }
+
     static let systemSimctlPath =
         "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
 
@@ -874,6 +878,10 @@ enum SimulatorRuntimeCleaner {
     ///
     /// - 删除前重新 list 一次，只有「最新清单里仍存在、仍明确可删除、且仍不是该平台最新版本
     ///   或不在本平台保留位」的 identifier 才会执行删除；已经消失的 identifier 视为成功；
+    /// - 对通过原保护条件的项，再重查 Xcode 构建/测试活动（无法确认或正在构建/测试时拒绝，
+    ///   仅打开 Xcode 仍可）以及确切 `runtimeIdentifier` 下的注册设备（无法确认该条目或
+    ///   有任何设备即拒绝）；
+    ///   受原保护条件拦截的项不会触发这两项额外检查；
     /// - 每个 identifier 单独执行 `simctl runtime delete`，失败逐条记录，不影响其它项；
     /// - 删除后轮询 `simctl runtime list`，直到本次提交的都消失或超时；
     ///   超时后仍在列表中的写入 `remaining`，并在 `failures` 里逐条说明；
@@ -938,6 +946,79 @@ enum SimulatorRuntimeCleaner {
             }
         }
 
+        var preDeleteFailures: [String: String] = [:]
+        var candidates: [(id: String, runtime: SimulatorRuntimeInfo)] = []
+        for identifier in requested {
+            guard let current = latestByID[identifier] else {
+                // 清单里已经没有它：后面按已消失处理。
+                continue
+            }
+            if current.deletable == false {
+                preDeleteFailures[identifier] = "simctl 标记该 Runtime 不可移除，已跳过"
+                continue
+            }
+            if let reason = skipReasons[identifier] {
+                preDeleteFailures[identifier] = "删除前复核未通过：\(reason)"
+                continue
+            }
+            guard allowedIDs.contains(identifier) else {
+                preDeleteFailures[identifier] = "删除前复核未通过：不在本次可删除清单中，已跳过"
+                continue
+            }
+            candidates.append((identifier, current))
+        }
+
+        // 只对通过原有保护条件的项做额外检查，避免保护项触发 ps / 设备清单。
+        if !candidates.isEmpty {
+            let activity = XcodeActivityInspector.runningActivity(runner: runner)
+            if let reason = activity.runtimeDeletionBlockReason {
+                for candidate in candidates {
+                    preDeleteFailures[candidate.id] = reason
+                }
+            }
+        }
+
+        let activityAllowed = candidates.filter { preDeleteFailures[$0.id] == nil }
+        if !activityAllowed.isEmpty {
+            var deviceChecks: [(id: String, runtimeIdentifier: String)] = []
+            for candidate in activityAllowed {
+                guard let runtimeIdentifier = exactRuntimeIdentifier(for: candidate.runtime) else {
+                    preDeleteFailures[candidate.id] =
+                        "删除前复核未通过：Runtime 缺少确切的 runtimeIdentifier，"
+                        + "无法确认关联模拟器设备，已保留"
+                    continue
+                }
+                deviceChecks.append((candidate.id, runtimeIdentifier))
+            }
+
+            if !deviceChecks.isEmpty {
+                switch registeredDevices(simctl: simctl, runner: runner) {
+                case let .loaded(devicesByRuntime):
+                    for candidate in deviceChecks {
+                        guard let devices = devicesByRuntime[candidate.runtimeIdentifier] else {
+                            preDeleteFailures[candidate.id] =
+                                "删除前复核未通过：设备清单中没有确切 runtimeIdentifier"
+                                + "（\(candidate.runtimeIdentifier)）对应的关联模拟器设备记录，"
+                                + "已保留 Runtime"
+                            continue
+                        }
+                        guard !devices.isEmpty else { continue }
+                        let summary = devices.map { "\($0.name)，\($0.udid)，\($0.state)" }.joined(separator: "；")
+                        preDeleteFailures[candidate.id] =
+                            "删除前复核未通过：仍有 \(devices.count) 台关联模拟器设备（\(summary)），"
+                            + "请确认是否还需要这些设备。如不再需要，请单独处理设备并重新扫描。"
+                    }
+                case let .failed(detail):
+                    for candidate in deviceChecks {
+                        preDeleteFailures[candidate.id] =
+                            "删除前无法确认关联模拟器设备（\(candidate.runtimeIdentifier)）："
+                            + "\(detail)，已保留 Runtime"
+                    }
+                }
+            }
+        }
+
+        let eligibleIDs = Set(candidates.map(\.id).filter { preDeleteFailures[$0] == nil })
         var removed: [String] = []
         var failures: [(id: String, message: String)] = []
         var submitted: [String] = []
@@ -949,15 +1030,11 @@ enum SimulatorRuntimeCleaner {
                 removed.append(identifier)
                 continue
             }
-            if current.deletable == false {
-                failures.append((identifier, "simctl 标记该 Runtime 不可移除，已跳过"))
+            if let reason = preDeleteFailures[identifier] {
+                failures.append((identifier, reason))
                 continue
             }
-            if let reason = skipReasons[identifier] {
-                failures.append((identifier, "删除前复核未通过：\(reason)"))
-                continue
-            }
-            guard allowedIDs.contains(identifier) else {
+            guard eligibleIDs.contains(identifier) else {
                 failures.append((identifier, "删除前复核未通过：不在本次可删除清单中，已跳过"))
                 continue
             }
@@ -1082,6 +1159,50 @@ enum SimulatorRuntimeCleaner {
 
     // MARK: 私有
 
+    private enum RegisteredDevicesResult {
+        case loaded([String: [SimulatorInventory.Device]])
+        case failed(String)
+    }
+
+    private static func exactRuntimeIdentifier(for runtime: SimulatorRuntimeInfo) -> String? {
+        guard let identifier = runtime.runtimeIdentifier,
+              identifier == identifier.trimmingCharacters(in: .whitespacesAndNewlines),
+              !identifier.isEmpty
+        else { return nil }
+        return identifier
+    }
+
+    private static func registeredDevices(
+        simctl: URL,
+        runner: any ProcessRunning & Sendable
+    ) -> RegisteredDevicesResult {
+        let arguments = SimulatorRuntimeCommand.deviceListArguments()
+        let command = "simctl " + arguments.joined(separator: " ")
+        guard let result = runner.run(
+            executable: simctl,
+            arguments: arguments,
+            environment: nil,
+            timeout: SimulatorRuntimeCommand.listTimeout
+        ) else {
+            return .failed("无法启动 `\(command)`")
+        }
+        if result.timedOut {
+            return .failed(
+                "`\(command)` 超过 \(Int(SimulatorRuntimeCommand.listTimeout)) 秒未返回"
+            )
+        }
+        guard result.status == 0 else {
+            let detail = outputMessage(result)
+            return .failed(
+                "`\(command)` 退出码 \(result.status)\(detail.isEmpty ? "" : "：\(detail)")"
+            )
+        }
+        guard let inventory = SimulatorInventory.decode(result.stdout) else {
+            return .failed("`\(command)` 返回的数据无效")
+        }
+        return .loaded(inventory.devices)
+    }
+
     private static func runList(
         simctl: URL,
         arguments: [String],
@@ -1195,8 +1316,8 @@ enum SimulatorRuntimeCleaner {
 
 /// Xcode / 构建测试活动提示。
 ///
-/// 只用于提示用户「现在删除 Runtime 可能需要重启 Xcode」，**不是拒绝条件**：
-/// Runtime 删除由 simctl 负责，Xcode 打开时也能删除，只是下次启动要重新下载。
+/// 删除 Runtime 前会重查活动：`.unknown` 与 `.buildOrTestRunning` 拒绝删除；
+/// 仅打开 Xcode（`.xcodeRunning`）仍允许删除，只提示用户删除后重启 Xcode。
 enum XcodeActivity: Equatable, Sendable {
     case idle
     case xcodeRunning(String)
@@ -1220,6 +1341,18 @@ enum XcodeActivity: Equatable, Sendable {
             return "检测到构建或测试正在运行（\(detail)），此时删除 Runtime 可能让进行中的任务失败，建议先停止"
         case .unknown:
             return "无法确认 Xcode 是否在运行，删除 Runtime 前请自行确认没有正在进行的构建"
+        }
+    }
+
+    var runtimeDeletionBlockReason: String? {
+        switch self {
+        case .idle, .xcodeRunning:
+            return nil
+        case let .buildOrTestRunning(detail):
+            return "删除前复核未通过：检测到构建或测试正在运行（\(detail)），"
+                + "请先停止后再删除 Runtime"
+        case .unknown:
+            return "删除前复核未通过：无法确认 xcodebuild/测试是否在运行，已保留 Runtime"
         }
     }
 }
@@ -1268,7 +1401,7 @@ enum XcodeActivityInspector {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             let fields = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
-            guard fields.count == 2, let pid = Int32(fields[0]), pid > 0 else { continue }
+            guard fields.count == 2, let pid = Int32(fields[0]), pid > 0 else { return .unknown }
             parsedAnyLine = true
 
             let command = String(fields[1])
@@ -1294,7 +1427,8 @@ enum XcodeActivityInspector {
 
     private static func isBuildOrTestProcess(base: String, lowered: String) -> Bool {
         switch base {
-        case "xcodebuild", "xctest", "xctestagent", "swift-test", "testmanagerd":
+        // testmanagerd can outlive a test session. Look for an actual runner.
+        case "xcodebuild", "xctest", "xctestagent", "swift-test":
             return true
         default:
             break

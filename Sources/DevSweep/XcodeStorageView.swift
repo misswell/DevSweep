@@ -14,14 +14,9 @@ import SwiftUI
 
 // MARK: - Runtime 数据源
 
-/// Runtime 清单、Xcode 活动状态与勾选记忆。
-///
-/// 与 `store.scan()` 并行：`refresh()` 在后台跑 `simctl runtime list` 与 `ps`，
-/// 回主线程填 `runtimes` / `activity`。`error` 非空表示 simctl 不可用或不认清单，
-/// 此时页面降级为「只处理文件缓存」，其余 12 个分类照常显示。
+/// 使用扫描器已过滤的清单，设备及运行时选择只在当次检查中有效。
 @MainActor
 final class XcodeRuntimeSource: ObservableObject {
-    /// UserDefaults key：Runtime 勾选（按 identifier 保存）。
     static let selectionDefaultsKey = "DevSweep.xcodeRuntimeSelection"
 
     @Published private(set) var runtimes: [SimulatorRuntimeInfo] = []
@@ -30,96 +25,53 @@ final class XcodeRuntimeSource: ObservableObject {
     @Published private(set) var selectedRuntimeIdentifiers: Set<String> = []
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var isRefreshing = false
-    /// 最近一次删除的逐条结果；`nil` 表示本次会话还没有删除动作。
     @Published private(set) var lastOutcome: SimulatorRuntimeCleanupOutcome?
-    /// 最近一次删除提交过的 identifier，用于「复制兜底命令」。
-    @Published private(set) var lastSubmittedIdentifiers: [String] = []
-
-    private let defaults: UserDefaults
+    private(set) var blockedReasons: [String: String] = [:]
+    private(set) var retentionWarnings: [String: String] = [:]
+    private(set) var runtimeSummaries: [SimulatorRuntimeSummary] = []
+    private(set) var selectableRuntimeIdentifiers: Set<String> = []
     private let runner: any ProcessRunning & Sendable
-    /// 记住用户是否显式调整过勾选；没有记录过一次时为 `false`，此时每次刷新都按默认策略重建。
-    private let hasStoredSelection: Bool
-    /// 手动删除的目标；与 `store.scan()` 的扫描互相独立。
-    private let protector = SimulatorRuntimeProtection()
-    private let diskInspector = XcodeDiskInspector()
 
-    init(
-        defaults: UserDefaults = .standard,
-        runner: any ProcessRunning & Sendable = ProcessRunner.shared
-    ) {
-        self.defaults = defaults
+    init(defaults: UserDefaults = .standard,
+         runner: any ProcessRunning & Sendable = ProcessRunner.shared) {
         self.runner = runner
-        self.hasStoredSelection = defaults.object(forKey: Self.selectionDefaultsKey) != nil
-        if let saved = defaults.stringArray(forKey: Self.selectionDefaultsKey) {
-            selectedRuntimeIdentifiers = Set(saved)
-        }
+        // Old versions persisted even automatically selected images. Never restore consent.
     }
 
-    // MARK: 派生数据（视图只读这些，不自己算）
-
-    /// 注入 `XcodeStorageSummary` 的 Runtime 摘要。
-    var runtimeSummaries: [SimulatorRuntimeSummary] {
-        Self.summaries(for: runtimes)
-    }
-
-    /// 保留策略只跟 `runtimes` 有关，算一次缓存起来。
-    ///
-    /// 之前 `removableIdentifiers` / `blockedReasons` / `selectableRuntimeIdentifiers`
-    /// 各自跑一遍 `removableIdentifiers(...)`，而 `blockedReasons[...]` 又写在
-    /// Runtime 行的 ForEach 里，N 个 Runtime 就是 N 次策略计算（每次 O(n log n)）。
-    /// 现在统一走这一个缓存。
-    private var policy: RemovableRuntimes {
-        if let cachedPolicy, cachedPolicyToken == runtimes {
-            return cachedPolicy
-        }
-        let computed = SimulatorRuntimeCleaner.removableIdentifiers(runtimes, protection: protector)
-        cachedPolicy = computed
-        cachedPolicyToken = runtimes
-        return computed
-    }
-
-    private var cachedPolicy: RemovableRuntimes?
-    private var cachedPolicyToken: [SimulatorRuntimeInfo]?
-
-    /// 可删除的 identifier（每平台保留最新）。
     var removableIdentifiers: [String] {
-        policy.removableIdentifiers
+        runtimes.map(\.identifier).filter { selectableRuntimeIdentifiers.contains($0) }
     }
 
-    /// 不可删除的 Runtime 及原因，用于行内解释。
-    var blockedReasons: [String: String] {
-        if let cachedBlockedReasons, cachedPolicyToken == runtimes {
-            return cachedBlockedReasons
+    /// Use the same filtered scan as the rest of the app, including its whitelist and
+    /// dependency decisions. A separate runtime list could reintroduce hidden targets.
+    func synchronize(items: [CacheItem], error: String?) {
+        let entries = items.filter { $0.kind == .simulatorRuntime }
+        let reasons = Dictionary(entries.compactMap { item -> (String, String)? in
+            guard let id = item.identifier, !item.canChooseInXcode else { return nil }
+            return (id, item.note)
+        }, uniquingKeysWith: { first, _ in first })
+        install(entries.compactMap(\.runtimeInfo), reasons: reasons, error: error)
+    }
+
+    private func install(_ list: [SimulatorRuntimeInfo], reasons: [String: String], error: String?) {
+        let policy = SimulatorRuntimeCleaner.removableIdentifiers(list)
+        let blocked = Dictionary(policy.blocked.map { ($0.runtime.identifier, $0.reason) },
+                                 uniquingKeysWith: { first, _ in first })
+        blockedReasons = blocked.merging(reasons) { _, detail in detail }
+        retentionWarnings = Dictionary(policy.kept.map { ($0.identifier, "保留本平台最新运行时") },
+                                       uniquingKeysWith: { first, _ in first })
+        selectableRuntimeIdentifiers = error == nil
+            ? Set(policy.removableIdentifiers).subtracting(blockedReasons.keys) : []
+        runtimeSummaries = list.map {
+            SimulatorRuntimeSummary(identifier: $0.identifier,
+                platform: SimulatorRuntimeCleaner.platformTitle($0.platformIdentifier),
+                version: $0.displayVersion, sizeBytes: max($0.sizeBytes ?? 0, 0),
+                deletable: selectableRuntimeIdentifiers.contains($0.identifier))
         }
-        let computed = Dictionary(
-            policy.blocked.map { ($0.runtime.identifier, $0.reason) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        cachedBlockedReasons = computed
-        return computed
+        selectedRuntimeIdentifiers.formIntersection(selectableRuntimeIdentifiers)
+        self.error = error
+        runtimes = list
     }
-
-    private var cachedBlockedReasons: [String: String]?
-
-    /// 「每平台保留最新版本」的说明。
-    ///
-    /// 这些条目仍然可勾选（平台只剩一个版本时也要能选），但删除前复核一定会保留它们。
-    /// 让用户在勾选的当下就看到结果，而不是点了「立即清理」才收到失败。
-    var retentionWarnings: [String: String] {
-        if let cachedRetentionWarnings, cachedPolicyToken == runtimes {
-            return cachedRetentionWarnings
-        }
-        let computed = Dictionary(
-            policy.kept.map {
-                ($0.identifier, "所属平台的最新版本，删除前会被保留；如需清理请先安装更高版本")
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
-        cachedRetentionWarnings = computed
-        return computed
-    }
-
-    private var cachedRetentionWarnings: [String: String]?
 
     /// 按平台分组的 Runtime，平台内版本从新到旧。
     var runtimeGroups: [XcodeRuntimeGroup] {
@@ -142,165 +94,60 @@ final class XcodeRuntimeSource: ObservableObject {
         Self.activityLike(activity)
     }
 
-    /// 测试注入：直接放进一份 Runtime 清单，不启动任何进程。
     func installForTesting(_ runtimes: [SimulatorRuntimeInfo]) {
-        self.runtimes = runtimes
-        self.error = nil
-        syncSelectionWithRuntimes()
+        install(runtimes, reasons: [:], error: nil)
     }
 
-    // MARK: 动作
-
-    /// 重新读 Runtime 清单与 Xcode 活动状态。与 `store.scan()` 并行，互不等待。
     func refresh() {
         guard !isRefreshing else { return }
         isRefreshing = true
         let runner = self.runner
         Task {
-            let result = await Task.detached(priority: .utility) { () -> XcodeRuntimeRefreshResult in
-                let activity = XcodeActivityInspector.runningActivity(runner: runner)
-                do {
-                    let runtimes = try SimulatorRuntimeCleaner.installedRuntimes(runner: runner)
-                    return XcodeRuntimeRefreshResult(runtimes: runtimes, error: nil, activity: activity)
-                } catch {
-                    return XcodeRuntimeRefreshResult(
-                        runtimes: [],
-                        error: Self.readableMessage(for: error),
-                        activity: activity
-                    )
-                }
+            activity = await Task.detached(priority: .utility) {
+                XcodeActivityInspector.runningActivity(runner: runner)
             }.value
-            self.activity = result.activity
-            if let error = result.error {
-                // 读不到清单时保留上一次的列表，但必须让用户看到降级原因。
-                self.error = error
-            } else {
-                self.runtimes = result.runtimes
-                self.error = nil
-            }
-            self.lastCheckedAt = Date()
-            self.syncSelectionWithRuntimes()
-            self.isRefreshing = false
+            lastCheckedAt = Date()
+            isRefreshing = false
         }
     }
 
-    /// 每平台保留最新，其余默认勾选；用户显式调整过之后只清理已消失的 identifier。
-    func selectionDefaults() {
-        let policy = SimulatorRuntimeCleaner.removableIdentifiers(runtimes, protection: protector)
-        let removable = Set(policy.removable.map(\.identifier))
-        if hasStoredSelection && defaults.object(forKey: Self.selectionDefaultsKey) != nil {
-            // 已存在用户偏好：只保留仍然存在且可删除的 identifier。
-            let kept = selectedRuntimeIdentifiers.intersection(removable)
-            if kept != selectedRuntimeIdentifiers {
-                selectedRuntimeIdentifiers = kept
-                persistSelection()
-            }
-            return
-        }
-        selectedRuntimeIdentifiers = removable
-        persistSelection()
-    }
-
-    /// 单条 Runtime 的勾选。
-    ///
-    /// 这里只拦「明确不可删除」的（simctl 标记不可移除 / 命中保护名单）。
-    /// **不再**要求它必须是「比最新版本旧的版本」——每个平台如果只剩一个版本，
-    /// 用户依然应该能明确选择删掉它，只是默认不勾。真正删除前
-    /// `SimulatorRuntimeDeletingExecutor` 会重新核对，并为「删掉平台唯一版本」
-    /// 给出明确理由，因此这里放开不会造成误删。
     func setRuntimeSelected(_ identifier: String, selected: Bool) {
-        guard selectableRuntimeIdentifiers.contains(identifier) || !selected else { return }
         if selected {
+            guard selectableRuntimeIdentifiers.contains(identifier) else { return }
             selectedRuntimeIdentifiers.insert(identifier)
         } else {
             selectedRuntimeIdentifiers.remove(identifier)
         }
-        persistSelection()
     }
 
-    /// 界面上允许用户勾选的 Runtime：排除 simctl 标记不可移除、以及被保护名单拦下的。
-    var selectableRuntimeIdentifiers: Set<String> {
-        if let cachedSelectable, cachedPolicyToken == runtimes {
-            return cachedSelectable
-        }
-        let computed = Set(runtimes.lazy.filter { $0.deletable != false }.map(\.identifier))
-            .subtracting(blockedReasons.keys)
-        cachedSelectable = computed
-        return computed
-    }
-
-    private var cachedSelectable: Set<String>?
-
-    /// 「模拟器 Runtime」行开关：整组勾选/取消所有可删除的 Runtime。
     func setAllRuntimesSelected(_ selected: Bool) {
-        if selected {
-            selectedRuntimeIdentifiers = selectableRuntimeIdentifiers
-        } else {
-            selectedRuntimeIdentifiers.removeAll()
-        }
-        persistSelection()
+        selectedRuntimeIdentifiers = selected ? selectableRuntimeIdentifiers : []
     }
 
-    /// 只勾选这一条：分类开关原本关着、用户直接点某个子项时用。
-    ///
-    /// 勾选记忆跨启动保留，直接插入会把上一次的其它勾选一起「继承」过来，
-    /// 看起来就像「只点了一个，却整列都勾上了」。
     func selectOnlyRuntime(_ identifier: String) {
         guard selectableRuntimeIdentifiers.contains(identifier) else { return }
         selectedRuntimeIdentifiers = [identifier]
-        persistSelection()
     }
 
-    /// 删除前把「当前勾选」再和真实清单核对一次：只保留仍然存在、且没有被标记
-    /// 为不可删除的 identifier。是否「仍是本平台最新版本」交给执行器在删除时复核，
-    /// 这里不静默剔除，否则界面勾了却什么都不发生。
     func takeDeletionIdentifiers() -> [String] {
-        let selectable = selectableRuntimeIdentifiers
-        let ordered = runtimes.map(\.identifier).filter {
-            selectable.contains($0) && selectedRuntimeIdentifiers.contains($0)
-        }
-        selectedRuntimeIdentifiers = selectedRuntimeIdentifiers.intersection(selectable)
-        return ordered
+        removableIdentifiers.filter { selectedRuntimeIdentifiers.contains($0) }
     }
 
-    /// 记录一次删除结果，并在成功后重新读清单（Runtime 已被 simctl 移除）。
-    func record(_ outcome: SimulatorRuntimeCleanupOutcome, submitted: [String]) {
-        lastOutcome = outcome
-        lastSubmittedIdentifiers = submitted
-        if !outcome.removed.isEmpty {
-            let removed = Set(outcome.removed)
-            runtimes.removeAll { removed.contains($0.identifier) }
-            selectedRuntimeIdentifiers.subtract(removed)
-            persistSelection()
+    func record(_ report: CleanupReport) {
+        let removed = report.removed.filter { $0.kind == .simulatorRuntime }.compactMap(\.identifier)
+        let failures = report.failures.compactMap { item, message -> (id: String, message: String)? in
+            guard item.kind == .simulatorRuntime, let id = item.identifier else { return nil }
+            return (id, message)
         }
-        if !outcome.isSuccess {
-            refresh()
-        }
+        guard !removed.isEmpty || !failures.isEmpty else { return }
+        lastOutcome = SimulatorRuntimeCleanupOutcome(removed: removed, failures: failures, remaining: [])
     }
 
-    func clearOutcome() {
-        lastOutcome = nil
-        lastSubmittedIdentifiers = []
-    }
+    func clearOutcome() { lastOutcome = nil }
 
-    /// 兜底命令：直接粘贴到终端重试。
     func fallbackCommandText() -> String {
-        SimulatorRuntimeCleaner.fallbackCommands(for: lastSubmittedIdentifiers).joined(separator: "\n")
-    }
-
-    nonisolated static func summaries(for runtimes: [SimulatorRuntimeInfo]) -> [SimulatorRuntimeSummary] {
-        let protector = SimulatorRuntimeProtection()
-        let policy = SimulatorRuntimeCleaner.removableIdentifiers(runtimes, protection: protector)
-        let removable = Set(policy.removable.map(\.identifier))
-        return runtimes.map { runtime in
-            SimulatorRuntimeSummary(
-                identifier: runtime.identifier,
-                platform: SimulatorRuntimeCleaner.platformTitle(runtime.platformIdentifier),
-                version: runtime.displayVersion,
-                sizeBytes: max(runtime.sizeBytes ?? 0, 0),
-                deletable: removable.contains(runtime.identifier)
-            )
-        }
+        // Never offer a delete command that could bypass dependency protection.
+        "xcrun simctl runtime list\nxcrun simctl list devices"
     }
 
     nonisolated static func activityLike(_ activity: XcodeActivity) -> XcodeActivityLike {
@@ -312,39 +159,6 @@ final class XcodeRuntimeSource: ObservableObject {
         }
     }
 
-    // MARK: 私有
-
-    private func syncSelectionWithRuntimes() {
-        if defaults.object(forKey: Self.selectionDefaultsKey) == nil {
-            selectionDefaults()
-            return
-        }
-        let removable = Set(removableIdentifiers)
-        let kept = selectedRuntimeIdentifiers.intersection(removable)
-        if kept != selectedRuntimeIdentifiers {
-            selectedRuntimeIdentifiers = kept
-            persistSelection()
-        }
-    }
-
-    private func persistSelection() {
-        defaults.set(Array(selectedRuntimeIdentifiers).sorted(), forKey: Self.selectionDefaultsKey)
-    }
-
-    nonisolated static func readableMessage(for error: Error) -> String {
-        if let runtimeError = error as? SimulatorRuntimeCleanupError {
-            return runtimeError.localizedDescription
-        }
-        let localized = (error as NSError).localizedDescription
-        return localized.isEmpty ? "无法读取模拟器 Runtime 列表" : localized
-    }
-}
-
-/// 后台刷新的一次性结果包（避免在 detached 任务里直接碰 actor 状态）。
-private struct XcodeRuntimeRefreshResult: Sendable {
-    let runtimes: [SimulatorRuntimeInfo]
-    let error: String?
-    let activity: XcodeActivity
 }
 
 /// 一个平台的 Runtime 分组；平台内按版本从新到旧。
@@ -443,19 +257,18 @@ struct XcodeStorageSelection: Equatable {
     private(set) var enabledCategories: Set<XcodeStorageCategory>
     /// 逐项勾选（只用于「展开后额外取消」的条目）。
     private(set) var excludedItemPaths: Set<String>
+    private var chosenDevices: Set<String> = []
 
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         var enabled = Set<XcodeStorageCategory>()
-        for category in XcodeStorageCategory.allCases {
+        for category in XcodeStorageCategory.allCases where !category.requiresIndividualChoice {
             let key = Self.categoryKeyPrefix + category.rawValue
             if let saved = defaults.object(forKey: key) as? Bool {
                 if saved { enabled.insert(category) }
             } else if category.defaultSwitchOn {
-                // 对齐参考实现：DerivedData / Xcode 缓存 / 模拟器日志缓存 /
-                // SwiftUI 预览 / 不可用模拟器 / 模拟器 Runtime 默认打开，其余默认关闭。
                 enabled.insert(category)
             }
         }
@@ -488,10 +301,8 @@ struct XcodeStorageSelection: Equatable {
             if runtimeSelectedCount >= runtimeSelectableCount { return .on }
             return .mixed
         }
-        let resolved = row.itemIDs.compactMap { itemsByID[$0] }
-        guard !resolved.isEmpty else {
-            return isCategoryEnabled(category) ? .on : .off
-        }
+        let resolved = row.itemIDs.compactMap { itemsByID[$0] }.filter(\.canChooseInXcode)
+        guard !resolved.isEmpty else { return .off }
         let chosen = resolved.filter {
             isItemSelected(SelectionMemory.key(for: $0.path), in: category)
         }.count
@@ -509,7 +320,9 @@ struct XcodeStorageSelection: Equatable {
         } else {
             enabledCategories.remove(category)
         }
-        defaults.set(enabled, forKey: Self.categoryKeyPrefix + category.rawValue)
+        if !category.requiresIndividualChoice {
+            defaults.set(enabled, forKey: Self.categoryKeyPrefix + category.rawValue)
+        }
     }
 
     /// 整行取消/恢复：文件分类只动逐项记录，Runtime 分类由 RuntimeSource 处理。
@@ -536,6 +349,27 @@ struct XcodeStorageSelection: Equatable {
         persistExcluded()
     }
 
+    mutating func resetIndividualChoices() {
+        chosenDevices.removeAll()
+        enabledCategories = enabledCategories.filter { !$0.requiresIndividualChoice }
+    }
+
+    /// Replace this scan's choices without modifying the user's category preferences.
+    mutating func selectRecommended(_ items: [CacheItem]) {
+        enabledCategories.removeAll()
+        chosenDevices.removeAll()
+        for item in items where XcodeStorageRisk.isXcodeStorageItem(item) {
+            let category = XcodeStorageClassifier.category(for: item)
+            let key = SelectionMemory.key(for: item.path)
+            if item.isRecommendedCache && category.isRebuildable && item.canChooseInXcode {
+                enabledCategories.insert(category)
+                excludedItemPaths.remove(key)
+            } else {
+                excludedItemPaths.insert(key)
+            }
+        }
+    }
+
     /// 逐项勾选记录本身（不含分类开关）。
     func isItemIncluded(path: String) -> Bool {
         !excludedItemPaths.contains(path)
@@ -546,7 +380,11 @@ struct XcodeStorageSelection: Equatable {
     /// 分类开关、子项复选框、`XcodeCleanupPlan` 三处都只认这一个函数，
     /// 才不会出现「开关/复选框是勾着的，但计划里算 0 字节」。
     func isItemSelected(_ path: String, in category: XcodeStorageCategory) -> Bool {
-        isCategoryEnabled(category) && isItemIncluded(path: path)
+        guard isCategoryEnabled(category) else { return false }
+        if category == .simulatorDevices || category == .unavailableSimulators {
+            return chosenDevices.contains(path)
+        }
+        return isItemIncluded(path: path)
     }
 
     /// 勾/取消单个子项，并同步分类开关。
@@ -561,6 +399,11 @@ struct XcodeStorageSelection: Equatable {
         in category: XcodeStorageCategory,
         siblings: [String]
     ) {
+        if category == .simulatorDevices || category == .unavailableSimulators {
+            if selected { chosenDevices.insert(path) } else { chosenDevices.remove(path) }
+            setCategory(category, enabled: selected || siblings.contains(where: chosenDevices.contains))
+            return
+        }
         if selected {
             if !enabledCategories.contains(category) {
                 setCategory(category, enabled: true)
@@ -608,7 +451,9 @@ struct XcodeCleanupPlan: Equatable {
 
     var summaryText: String {
         var parts: [String] = []
-        if !items.isEmpty { parts.append("\(items.count) 个缓存条目") }
+        let devices = items.filter { $0.kind == .simulatorDevice }.count
+        if items.count > devices { parts.append("\(items.count - devices) 个文件项目") }
+        if devices > 0 { parts.append("\(devices) 台模拟器") }
         if !runtimeIdentifiers.isEmpty { parts.append("\(runtimeIdentifiers.count) 个 Runtime") }
         return parts.isEmpty ? "没有可清理的项目" : parts.joined(separator: "、")
     }
@@ -621,28 +466,25 @@ struct XcodeCleanupPlan: Equatable {
         runtimeBytesByIdentifier: [String: Int64]
     ) -> XcodeCleanupPlan {
         var chosen: [CacheItem] = []
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for row in rows {
             guard let category = XcodeStorageCategory.allCases.first(where: {
                 XcodeStorageClassifier.rowID(for: $0) == row.id
-            }) else { continue }
-            let wanted = Set(row.itemIDs)
-            for item in items where wanted.contains(item.id) {
-                // 手动项也允许被选择：安全由「逐项勾选 + 执行器自身复核」保证，
-                // 而不是在这里静默剔除，否则用户勾了却删不掉、或者根本点不动。
-                // 是否进入计划只看 `isItemSelected`，与开关/复选框显示完全一致。
-                guard selection.isItemSelected(
-                    SelectionMemory.key(for: item.path), in: category
-                ) else { continue }
+            }), category != .runtimes, selection.isCategoryEnabled(category) else { continue }
+            for id in row.itemIDs {
+                guard let item = byID[id], item.canChooseInXcode,
+                      selection.isItemSelected(SelectionMemory.key(for: item.path), in: category)
+                else { continue }
                 chosen.append(item)
             }
         }
-
+        let allowed = Set(items.filter { $0.kind == .simulatorRuntime && $0.canChooseInXcode }.compactMap(\.identifier))
         let runtimeRow = rows.first {
             $0.id == XcodeStorageClassifier.rowID(for: .runtimes)
         }
         let runtimeCategoryEnabled = selection.isCategoryEnabled(.runtimes)
         let runtimeIDs = runtimeCategoryEnabled
-            ? (runtimeRow?.runtimeIdentifiers ?? []).filter { selectedRuntimeIdentifiers.contains($0) }
+            ? (runtimeRow?.runtimeIdentifiers ?? []).filter { selectedRuntimeIdentifiers.contains($0) && allowed.contains($0) }
             : []
         let runtimeBytes = runtimeIDs.reduce(Int64(0)) {
             $0 + max(0, runtimeBytesByIdentifier[$1] ?? 0)
@@ -718,10 +560,10 @@ struct XcodeStorageView: View {
     @ObservedObject private var store: DevSweepStore
     @ObservedObject private var runtimeSource: XcodeRuntimeSource
     private let onCleanItems: ([CacheItem]) -> Void
-    private let onDeleteRuntimes: ([String]) -> Void
 
     @State private var selection: XcodeStorageSelection
     @State private var expanded: Set<String> = []
+    @State private var devicesFirst = false
     @State private var disk: XcodeDiskSnapshot?
     @State private var pendingVerdict: PreflightVerdict?
     @State private var showingPreflight = false
@@ -732,8 +574,7 @@ struct XcodeStorageView: View {
     init(
         store: DevSweepStore,
         runtimeSource: XcodeRuntimeSource,
-        onCleanItems: @escaping ([CacheItem]) -> Void,
-        onDeleteRuntimes: @escaping ([String]) -> Void
+        onCleanItems: @escaping ([CacheItem]) -> Void
     ) {
         _store = ObservedObject(wrappedValue: store)
         _runtimeSource = ObservedObject(wrappedValue: runtimeSource)
@@ -755,12 +596,12 @@ struct XcodeStorageView: View {
             diskAvailableBytes: nil
         ))
         self.onCleanItems = onCleanItems
-        self.onDeleteRuntimes = onDeleteRuntimes
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             headerCard
+            simulatorGuide
             if let error = runtimeSource.error {
                 degradationCard(error)
             }
@@ -771,16 +612,23 @@ struct XcodeStorageView: View {
             actionBar
         }
         .onAppear {
+            runtimeSource.setAllRuntimesSelected(false)
+            synchronizeScan()
             markCheckedIfNeeded()
             refreshSnapshotIfNeeded()
         }
+        .onChange(of: store.itemsRevision) { _ in synchronizeScan() }
         .onChange(of: inputKey) { _ in refreshSnapshotIfNeeded() }
         .onChange(of: store.isScanning) { isScanning in
             if !isScanning {
                 markCheckedIfNeeded()
                 refreshSnapshotIfNeeded()
             }
-            if isScanning { runtimeSource.refresh() }
+            if isScanning {
+                selection.resetIndividualChoices()
+                runtimeSource.setAllRuntimesSelected(false)
+                directCleanup = nil
+            }
         }
         .onChange(of: runtimeSource.lastCheckedAt) { value in
             if let value { lastCheckedAt = value }
@@ -789,22 +637,6 @@ struct XcodeStorageView: View {
             Button("知道了") { pendingVerdict = nil }
         } message: {
             Text(pendingVerdict?.text ?? "")
-        }
-        .confirmationDialog(
-            "仍有程序正在使用这些缓存，继续清理？",
-            isPresented: Binding(
-                get: { pendingVerdict?.canProceed == true },
-                set: { if !$0 { pendingVerdict = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("继续清理", role: .destructive) {
-                if let verdict = pendingVerdict { performCleanup(verdict: verdict) }
-                pendingVerdict = nil
-            }
-            Button("取消", role: .cancel) { pendingVerdict = nil }
-        } message: {
-            Text(verbatim: confirmMessageText)
         }
         .confirmationDialog(
             directCleanup?.title ?? "确认清理？",
@@ -825,14 +657,6 @@ struct XcodeStorageView: View {
         }
     }
 
-    /// 先拼成局部字符串再交给 Text：直接内联会让 SwiftUI 的类型检查超时。
-    private var confirmMessageText: String {
-        let reason = pendingVerdict?.text ?? ""
-        let targets = plan.summaryText
-        let size = plan.totalBytes.devSweepFileSize
-        return reason + "\n\n将处理 " + targets + "，合计 " + size + "。"
-    }
-
     // MARK: 派生（全部读缓存，body 里不再重算）
 
     /// 缓存一次快照：分类、汇总、13 行、id 映射只在该变的东西变时重算。
@@ -843,7 +667,13 @@ struct XcodeStorageView: View {
     /// 快照对应的输入指纹：条目数 + 总大小 + Runtime 清单 + 磁盘信息。
     @State private var snapshotKey: XcodeSnapshotKey?
 
-    private var rows: [XcodeStorageRow] { snapshot.rows }
+    private var rows: [XcodeStorageRow] {
+        guard devicesFirst else { return snapshot.rows }
+        let priority = [XcodeStorageCategory.unavailableSimulators, .simulatorDevices, .runtimes]
+            .map { XcodeStorageClassifier.rowID(for: $0) }
+        return priority.compactMap { id in snapshot.rows.first { $0.id == id && !$0.isEmpty } }
+            + snapshot.rows.filter { $0.isEmpty || !priority.contains($0.id) }
+    }
     private var summary: XcodeStorageSummary { snapshot.summary }
 
     private var inputKey: XcodeSnapshotKey {
@@ -855,6 +685,15 @@ struct XcodeStorageView: View {
             diskTotalBytes: disk?.totalBytes,
             diskAvailableBytes: disk?.availableBytes
         )
+    }
+
+    private func synchronizeScan() {
+        let failure = store.lastReport?.diagnostics.first {
+            $0.reason.contains("无法读取模拟器 Runtime")
+        }?.reason
+        runtimeSource.synchronize(items: store.items, error: failure)
+        snapshotKey = nil
+        refreshSnapshotIfNeeded()
     }
 
     private func refreshSnapshotIfNeeded() {
@@ -881,11 +720,6 @@ struct XcodeStorageView: View {
     /// 分类三态判定要用的 id → 条目映射，随快照一起算好。
     private var itemsByID: [UUID: CacheItem] { snapshot.itemsByID }
 
-    /// 可勾选的 Runtime 数量；`selected == true` 时只数其中已被勾选的。
-    ///
-    /// 必须用 `selectableRuntimeIdentifiers`（复选框实际允许勾的集合），不能用
-    /// `removableIdentifiers`（保留策略，天生不含每平台最新版本）。两者不一致时
-    /// 开关会按「可清理 0 条」回落到持久化状态，出现「开关是开、子项没勾」。
     private func selectableRuntimeCount(selected: Bool) -> Int {
         let selectable = runtimeSource.selectableRuntimeIdentifiers
         guard selected else { return selectable.count }
@@ -897,23 +731,8 @@ struct XcodeStorageView: View {
         _ category: XcodeStorageCategory,
         row: XcodeStorageRow
     ) -> Bool {
-        guard !isBusy else { return false }
-        if category == .runtimes {
-            return selectableRuntimeCount(selected: false) > 0
-        }
-        return !row.isEmpty
-    }
-
-    /// 分类行「清理这一项」是否可用：Runtime 只对可实际删除的版本开放。
-    private func canCleanCategory(
-        _ category: XcodeStorageCategory,
-        row: XcodeStorageRow
-    ) -> Bool {
-        guard !isBusy else { return false }
-        if category == .runtimes {
-            return !runtimeSource.removableIdentifiers.isEmpty
-        }
-        return !row.isEmpty
+        guard !isBusy, !category.requiresIndividualChoice else { return false }
+        return items(for: row).contains(where: \.canChooseInXcode)
     }
 
     /// 勾/取消单条 Runtime，并同步「模拟器 Runtime」分类开关，语义与文件子项一致。
@@ -977,12 +796,12 @@ struct XcodeStorageView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(XcodeStorageMetrics.headline(
-                        label: "Xcode 缓存",
+                        label: "Xcode 总占用",
                         bytes: summary.totalBytes,
                         diskTotalBytes: summary.diskTotalBytes
                     ))
                     .font(.title3.weight(.semibold).monospacedDigit())
-                    Text("可重建 \(summary.rebuildableBytes.devSweepFileSize) · 需确认 \(summary.reviewBytes.devSweepFileSize) · 手动 \(summary.manualBytes.devSweepFileSize)")
+                    Text("可重建 \(summary.rebuildableBytes.devSweepFileSize) · 需确认 \(summary.reviewBytes.devSweepFileSize) · 手动 \(summary.manualBytes.devSweepFileSize) · 运行时 \(summary.runtimeBytes.devSweepFileSize)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1004,7 +823,7 @@ struct XcodeStorageView: View {
                     .foregroundStyle(.secondary)
                 if isBusy {
                     ProgressView().controlSize(.small)
-                    Text(store.isScanning ? "检测中…" : (store.isCleaning ? "正在清理…" : "正在读取 Runtime…"))
+                    Text(store.isScanning ? "检测中…" : (store.isCleaning ? "正在清理…" : "正在检查构建状态…"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1018,7 +837,6 @@ struct XcodeStorageView: View {
                     disk = XcodeDiskInspector().snapshot()
                     lastCheckedAt = Date()
                     store.scan()
-                    runtimeSource.refresh()
                 } label: {
                     Label("重新检测", systemImage: "arrow.clockwise")
                 }
@@ -1033,6 +851,47 @@ struct XcodeStorageView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(Color.primary.opacity(0.08))
+        }
+    }
+
+    @ViewBuilder
+    private var simulatorGuide: some View {
+        let devices = snapshot.classified.byCategory[.simulatorDevices] ?? []
+        let unavailable = snapshot.classified.byCategory[.unavailableSimulators] ?? []
+        let review = (devices + unavailable).filter { $0.simulatorAdvice?.worthReviewing == true }
+        let bytes = review.reduce(Int64(0)) { $0 + $1.size }
+        if !devices.isEmpty || !unavailable.isEmpty || !runtimeSource.runtimes.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Label("模拟器清理建议", systemImage: "iphone.gen3")
+                        .font(.headline)
+                    Spacer()
+                    Button("仅选可重建缓存") {
+                        selection.selectRecommended(store.items)
+                        runtimeSource.setAllRuntimesSelected(false)
+                    }
+                    .disabled(isBusy)
+                    Button(devicesFirst ? "恢复分类顺序" : "查看设备") {
+                        devicesFirst.toggle()
+                        guard devicesFirst else { return }
+                        for category in [XcodeStorageCategory.simulatorDevices, .unavailableSimulators] {
+                            expanded.insert(XcodeStorageClassifier.rowID(for: category))
+                        }
+                    }.disabled(devices.isEmpty && unavailable.isEmpty)
+                }
+                Text(review.isEmpty
+                     ? "没有闲置满 30 天或已不可用的可核实设备。建议先清日志与缓存。"
+                     : "\(review.count) 台设备值得核对，共 \(bytes.devSweepFileSize)。闲置满 30 天或不可用，仍可能有项目数据。")
+                    .font(.callout)
+                ForEach(review.prefix(3)) { item in
+                    Text("\(item.name) · \(item.statusTitle ?? "") · \(item.sizeText)")
+                        .font(.caption.monospacedDigit()).lineLimit(1)
+                }
+                Text("仅选缓存会替换本页勾选。设备含 App 和登录数据，运行时由多台设备共享，两者均需单独确认。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
@@ -1075,7 +934,7 @@ struct XcodeStorageView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(runtimeSource.fallbackCommandText(), forType: .string)
                     } label: {
-                        Label("复制兜底命令", systemImage: "doc.on.doc")
+                        Label("复制检查命令", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(.bordered)
                 }
@@ -1087,7 +946,6 @@ struct XcodeStorageView: View {
                 .buttonStyle(.borderless)
                 .help("关闭本次结果")
             }
-            // Runtime 失败与设备失败分开展示：本页只处理 Runtime，设备永远不在这里删除。
             if !outcome.removed.isEmpty {
                 Text("已删除 Runtime " + outcome.removed.joined(separator: "、"))
                     .font(.caption.monospaced())
@@ -1106,7 +964,7 @@ struct XcodeStorageView: View {
                     .foregroundStyle(.orange)
                     .textSelection(.enabled)
             }
-            Text("以上失败只涉及模拟器 Runtime。模拟器设备（Devices）不在本页删除，请到模拟器页面关机后单独处理。")
+            Text("运行时和设备分别核验。请先查看依赖关系，再决定是否移除设备。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -1118,15 +976,17 @@ struct XcodeStorageView: View {
     // MARK: 分类列表
 
     private var categorySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let currentPlan = plan
+        let selectedIDs = Set(currentPlan.items.map(\.id))
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Xcode 缓存分类")
+                Text("Xcode 空间分类")
                     .font(.headline)
                 Text("\(XcodeStorageCategory.allCases.count) 个分类")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("已选 " + plan.summaryText + " · " + plan.totalBytes.devSweepFileSize)
+                Text("已选 " + currentPlan.summaryText + " · " + currentPlan.totalBytes.devSweepFileSize)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -1162,7 +1022,9 @@ struct XcodeStorageView: View {
                             runtimeSource: runtimeSource,
                             isBusy: isBusy,
                             isToggleEnabled: isCategoryToggleEnabled(category, row: row),
-                            canCleanCategory: canCleanCategory(category, row: row),
+                            canCleanCategory: category == .runtimes
+                                ? !currentPlan.runtimeIdentifiers.isEmpty
+                                : row.itemIDs.contains(where: selectedIDs.contains),
                             onToggleCategory: { enabled in
                                 // 打开 = 该分类整组参与清理；关闭 = 整组退出，并撤销逐项取消记录。
                                 selection.setCategory(category, enabled: enabled)
@@ -1191,7 +1053,7 @@ struct XcodeStorageView: View {
                                     selected,
                                     path: path,
                                     in: category,
-                                    siblings: items(for: row).map {
+                                    siblings: items(for: row).filter(\.canChooseInXcode).map {
                                         SelectionMemory.key(for: $0.path)
                                     }
                                 )
@@ -1219,8 +1081,13 @@ struct XcodeStorageView: View {
     }
 
     private func items(for row: XcodeStorageRow) -> [CacheItem] {
-        let wanted = Set(row.itemIDs)
-        return store.items.filter { wanted.contains($0.id) }
+        let list = row.itemIDs.compactMap { itemsByID[$0] }
+        guard list.first?.kind == .simulatorDevice else { return list }
+        return list.sorted {
+            let left = $0.simulatorAdvice?.worthReviewing == true
+            let right = $1.simulatorAdvice?.worthReviewing == true
+            return left == right ? $0.size > $1.size : left
+        }
     }
 
     private func emptyHint(for category: XcodeStorageCategory) -> String {
@@ -1308,7 +1175,7 @@ struct XcodeStorageView: View {
     private var preflightPreview: PreflightVerdict {
         XcodeLaunchPreflight.preflight(
             activity: runtimeSource.activityLike,
-            targets: plan.items
+            targets: plan.items, extraCategories: plan.runtimeIdentifiers.isEmpty ? [] : [.runtimes]
         )
     }
 
@@ -1319,35 +1186,16 @@ struct XcodeStorageView: View {
         if !store.items.isEmpty || lastCheckedAt == nil {
             lastCheckedAt = Date()
         }
-        runtimeSource.selectionDefaults()
-        if runtimeSource.lastCheckedAt == nil && !runtimeSource.isRefreshing {
-            runtimeSource.refresh()
-        }
+        if !runtimeSource.isRefreshing { runtimeSource.refresh() }
     }
 
     private func requestCleanup() {
-        guard !plan.isEmpty else { return }
-        // 点击的那一刻重新算一次预检，绝不使用渲染时的旧状态。
-        let verdict = XcodeLaunchPreflight.preflight(
-            activity: runtimeSource.activityLike,
-            targets: plan.items
-        )
-        switch verdict {
-        case .block:
-            // 阻止态只弹 alert：没有可确认的分支。
-            pendingVerdict = verdict
-            showingPreflight = true
-        case .warn:
-            // 警告态弹确认框，用户确认后才执行。
-            pendingVerdict = verdict
-        case .proceed:
-            performCleanup(verdict: verdict)
-            pendingVerdict = nil
-        }
+        let selected = plan
+        requestDirectCleanup(title: "确认清理所选项目？", plan: selected,
+                             extraCategories: selected.runtimeIdentifiers.isEmpty ? [] : [.runtimes])
     }
 
-    /// 分类行 / 子项行的「清理这一项」：不依赖分类开关或勾选状态，
-    /// 但始终先展示确认框，避免单击即删除。
+    /// 任何入口都冻结本次确认的项目，拒绝在弹窗后替换目标。
     private func requestDirectCleanup(
         title: String,
         plan: XcodeCleanupPlan,
@@ -1369,7 +1217,7 @@ struct XcodeStorageView: View {
 
     private func requestCategoryCleanup(row: XcodeStorageRow, category: XcodeStorageCategory) {
         if category == .runtimes {
-            let identifiers = runtimeSource.removableIdentifiers
+            let identifiers = plan.runtimeIdentifiers
             guard !identifiers.isEmpty else { return }
             let bytes = identifiers.reduce(Int64(0)) { total, identifier in
                 total + max(runtimeSource.runtimes.first { $0.identifier == identifier }?.sizeBytes ?? 0, 0)
@@ -1383,7 +1231,8 @@ struct XcodeStorageView: View {
             )
             return
         }
-        let targets = items(for: row)
+        let ids = Set(row.itemIDs)
+        let targets = plan.items.filter { ids.contains($0.id) }
         guard !targets.isEmpty else { return }
         requestDirectCleanup(
             title: "确认清理「\(row.title)」？",
@@ -1393,6 +1242,7 @@ struct XcodeStorageView: View {
     }
 
     private func requestDirectItemCleanup(_ item: CacheItem) {
+        guard item.canChooseInXcode else { return }
         requestDirectCleanup(
             title: "确认清理「\(item.name)」？",
             plan: XcodeCleanupPlan(items: [item], runtimeIdentifiers: [], runtimeBytes: 0)
@@ -1412,27 +1262,34 @@ struct XcodeStorageView: View {
         )
     }
 
-    private func performCleanup(verdict: PreflightVerdict) {
-        guard verdict.canProceed else { return }
-        execute(plan)
-    }
-
     private func execute(_ plan: XcodeCleanupPlan) {
-        guard !plan.isEmpty else { return }
-        if !plan.items.isEmpty {
-            onCleanItems(plan.items)
+        let images = runtimeItemsByIdentifier
+        let runtimes = plan.runtimeIdentifiers.compactMap { images[$0] }
+        let targets = plan.items + runtimes
+        guard !isBusy, !targets.isEmpty, runtimes.count == plan.runtimeIdentifiers.count,
+              targets.allSatisfy({ $0.canChooseInXcode && itemsByID[$0.id] != nil }) else {
+            pendingVerdict = .block("扫描结果已变化，请重新核对选择。")
+            showingPreflight = true
+            return
         }
-        if !plan.runtimeIdentifiers.isEmpty {
-            onDeleteRuntimes(plan.runtimeIdentifiers)
-        }
+        onCleanItems(targets)
     }
 
     private func directMessage(_ request: DirectCleanup) -> String {
         var lines = [request.verdict.text]
+        let devices = request.plan.items.filter { $0.kind == .simulatorDevice }
+        if !devices.isEmpty {
+            lines.append("会永久删除以下模拟器及其中的 App、登录状态和数据，无法撤销。删除设备本身不会移除运行时。")
+            lines += devices.map { "\($0.name) · \($0.details)" }
+        }
+        let images = runtimeItemsByIdentifier
+        lines += request.plan.runtimeIdentifiers.compactMap { images[$0]?.name }
         if !request.plan.items.isEmpty {
             let size = request.plan.items.reduce(Int64(0)) { $0 + max(0, $1.size) }
             lines.append("将清理 \(request.plan.items.count) 项，合计 \(size.devSweepFileSize)。")
-            if request.plan.items.contains(where: { $0.kind.isNonRecoverable }) {
+            if !devices.isEmpty {
+                if devices.count < request.plan.items.count { lines.append("其余文件移入废纸篓。") }
+            } else if request.plan.items.contains(where: { $0.kind.isNonRecoverable }) {
                 lines.append("包含不可从废纸篓恢复的项目。")
             } else {
                 lines.append("普通目录会移入废纸篓，可恢复。")
@@ -1485,7 +1342,7 @@ private struct XcodeStorageCategoryRow: View {
     private var toggleHelp: String {
         guard isToggleEnabled else {
             if isBusy { return "正在扫描或清理，稍后再调整" }
-            if isRuntimeRow { return "当前没有可勾选的 Runtime（每平台最新版本默认保留）" }
+            if category.requiresIndividualChoice { return "请展开后逐项选择" }
             return "该分类当前没有内容"
         }
         return "打开后在「立即清理」时处理这一分类"
@@ -1494,6 +1351,14 @@ private struct XcodeStorageCategoryRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
+                if category.requiresIndividualChoice {
+                    Button(action: onToggleExpanded) {
+                        Image(systemName: state == .off ? "list.bullet" : "checklist")
+                            .frame(width: 32)
+                    }
+                    .buttonStyle(.borderless).disabled(!canExpand)
+                    .help("展开后逐项选择")
+                } else {
                 Toggle("", isOn: Binding(
                     get: { state != .off },
                     set: { onToggleCategory($0) }
@@ -1503,6 +1368,7 @@ private struct XcodeStorageCategoryRow: View {
                 .controlSize(.small)
                 .disabled(!isToggleEnabled)
                 .help(toggleHelp)
+                }
 
                 Image(systemName: icon)
                     .font(.title3)
@@ -1542,7 +1408,7 @@ private struct XcodeStorageCategoryRow: View {
 
                 Menu {
                     Button(role: .destructive, action: onCleanCategory) {
-                        Label("清理这一项", systemImage: "trash")
+                        Label("清理此分类已选项", systemImage: "trash")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -1551,8 +1417,8 @@ private struct XcodeStorageCategoryRow: View {
                 .fixedSize()
                 .disabled(!canCleanCategory || isBusy)
                 .help(canCleanCategory
-                    ? "直接清理「\(row.title)」中的全部条目（会再次确认）"
-                    : (isBusy ? "正在扫描或清理，稍后再试" : emptyHint))
+                    ? "清理「\(row.title)」中已勾选的项目（会再次确认）"
+                    : (isBusy ? "正在扫描或清理，稍后再试" : "请先选择要清理的项目"))
                 .accessibilityLabel("清理 \(row.title)")
 
                 Button(action: onToggleExpanded) {
@@ -1614,7 +1480,7 @@ private struct XcodeStorageCategoryRow: View {
                     XcodeStorageItemRow(
                         item: item,
                         included: Binding(
-                            get: { isItemSelected(SelectionMemory.key(for: item.path)) },
+                            get: { item.canChooseInXcode && isItemSelected(SelectionMemory.key(for: item.path)) },
                             set: { onToggleItem(SelectionMemory.key(for: item.path), $0) }
                         ),
                         isBusy: isBusy,
@@ -1635,7 +1501,7 @@ private struct XcodeStorageCategoryRow: View {
 
     private var requiresManualRecovery: Bool {
         switch category {
-        case .runtimes, .archives, .simulatorDevices, .unavailableSimulators, .deviceSupport:
+        case .runtimes, .simulatorDevices, .unavailableSimulators:
             return true
         default:
             return false
@@ -1666,7 +1532,7 @@ private struct XcodeStorageCategoryRow: View {
 private struct XcodeRuntimeRow: View {
     let runtime: SimulatorRuntimeInfo
     let blockReason: String?
-    /// 「每平台保留最新版本」的提示：仍可勾选，但删除时会被保留，先告诉用户。
+    /// 每平台最新版本不允许勾选。
     let retentionWarning: String?
     @Binding var isSelected: Bool
     let isBusy: Bool
@@ -1692,7 +1558,7 @@ private struct XcodeRuntimeRow: View {
             Toggle("", isOn: $isSelected)
                 .labelsHidden()
                 .toggleStyle(.checkbox)
-                .disabled(blockReason != nil || isBusy)
+                .disabled(!canDelete || isBusy)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
@@ -1719,7 +1585,7 @@ private struct XcodeRuntimeRow: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("删除后需重新下载；使用该版本的模拟器设备会变得不可用，不可从废纸篓恢复")
+                    Text("未关联设备。删除后需重新安装，无法从废纸篓恢复")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -1768,7 +1634,7 @@ private struct XcodeStorageItemRow: View {
             Toggle("", isOn: $included)
                 .labelsHidden()
                 .toggleStyle(.checkbox)
-                .disabled(isBusy)
+                .disabled(isBusy || !item.canChooseInXcode)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
@@ -1780,18 +1646,18 @@ private struct XcodeStorageItemRow: View {
                         XcodeRiskBadge(title: "不可从废纸篓恢复", color: .red)
                     }
                 }
-                Text(item.path.devSweepDisplayPath)
+                Text(item.kind == .simulatorDevice ? item.details : item.path.devSweepDisplayPath)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(item.kind == .simulatorDevice ? 2 : 1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                     .help(Text(verbatim: item.path.path))
                 if !item.note.isEmpty {
                     Text(item.note)
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 12)
@@ -1802,7 +1668,7 @@ private struct XcodeStorageItemRow: View {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
-            .disabled(isBusy)
+            .disabled(isBusy || !item.canChooseInXcode)
             .help("直接清理这一项（会再次确认）")
             .accessibilityLabel("清理 \(item.name)")
         }

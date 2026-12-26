@@ -23,9 +23,9 @@ enum CleanupKind: String, Hashable {
     /// 该类型的条目体积不可测量（或与「能不能删」无关），不参与 1 MB 门槛过滤。
     var isSizeAgnostic: Bool {
         switch self {
-        case .timeMachineSnapshot, .temporaryArtifact:
+        case .timeMachineSnapshot, .temporaryArtifact, .simulatorRuntime:
             return true
-        case .trash, .trashContents, .simulatorDevice, .simulatorRuntime,
+        case .trash, .trashContents, .simulatorDevice,
              .dockerPrune, .toolCommand, .requestLogTrim, .temporaryWorkspace:
             return false
         }
@@ -195,8 +195,11 @@ struct CacheItem: Identifiable, Hashable {
     /// 风险徽章文字覆盖：XCTest clone 等动态状态项需要显示
     /// 「可安全清理 / 正在测试 / 无法确认状态」，而不是通用风险标题。
     var statusTitle: String?
+    var simulatorAdvice: SimulatorAdvice?
+    var runtimeInfo: SimulatorRuntimeInfo?
     var projectRoot: URL? = nil
     var isSelected: Bool
+    let recommendedAtScan: Bool
 
     init(
         category: String,
@@ -231,6 +234,7 @@ struct CacheItem: Identifiable, Hashable {
         self.note = note
         self.statusTitle = statusTitle
         self.isSelected = isSelected ?? (risk == .safe && kind == .trash)
+        self.recommendedAtScan = self.isSelected
     }
 
     var sizeText: String {
@@ -248,6 +252,27 @@ struct CleanupSelection {
         items.filter { $0.isSelected && $0.risk != .manual && isBatchSelectable($0) }
     }
 
+    static func confirmation(for items: [CacheItem]) -> String {
+        let size = SizeSummary.of(items)
+        var lines = ["将处理 \(items.count) 项，共 \(size.text)" + (size.note.map { "（\($0)）" } ?? "")]
+        if items.count == 1, let first = items.first {
+            lines.append(first.details)
+            lines.append(first.note)
+        }
+        let review = items.filter { $0.risk != .safe }
+        if items.count > 1 && !review.isEmpty {
+            lines.append("需确认 \(review.count) 项，包括 " + review.prefix(4).map(\.name).joined(separator: "、"))
+        }
+        if items.contains(where: { $0.kind.isNonRecoverable }) {
+            lines.append("此操作不会进入废纸篓，无法撤销。")
+        } else if items.contains(where: { $0.kind == .trashContents }) {
+            lines.append("目录会保留，其中所有子项将移入废纸篓。")
+        } else {
+            lines.append("所选文件将移入废纸篓，清空废纸篓后才会释放空间。")
+        }
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
     static func remainingItems(from items: [CacheItem], removing removedItems: [CacheItem]) -> [CacheItem] {
         let removedIDs = Set(removedItems.map(\.id))
         return items.filter { !removedIDs.contains($0.id) }
@@ -258,9 +283,9 @@ struct CleanupSelection {
     static func isBatchSelectable(_ item: CacheItem) -> Bool {
         guard item.risk != .manual else { return false }
         switch item.kind {
-        case .trash, .simulatorDevice, .simulatorRuntime:
+        case .trash:
             return true
-        case .trashContents:
+        case .simulatorDevice, .simulatorRuntime, .trashContents:
             return false
         case .dockerPrune, .toolCommand, .requestLogTrim, .timeMachineSnapshot, .temporaryArtifact, .temporaryWorkspace:
             return false

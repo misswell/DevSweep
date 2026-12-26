@@ -2,11 +2,7 @@ import Foundation
 import XCTest
 @testable import DevSweep
 
-/// 「Xcode 空间」里两个曾经点不动的选择路径：
-/// 1. 手动项（DeviceSupport 等）的复选框曾经被 `.disabled(risk == .manual)` 锁死，
-///    但分类开关又把它算成「已包含」，用户看到勾着却取消不掉；
-/// 2. Runtime 的勾选曾经要求「必须是比最新版本旧的版本」，于是每个平台只剩一个
-///    版本时永远点不动。
+/// 逐项确认与运行时保留规则必须反映到勾选和清理计划。
 @MainActor
 final class XcodeSelectionTests: XCTestCase {
     private let defaultsSuite = "DevSweepXcodeSelectionTests"
@@ -215,14 +211,14 @@ final class XcodeSelectionTests: XCTestCase {
         XCTAssertEqual(state(selected: 1, selectable: 2), .mixed)
     }
 
-    // MARK: - Runtime 最新版本也可选
+    // MARK: - Runtime 最新版本保留
 
-    func testNewestRuntimeIsSelectable() {
+    func testNewestRuntimeIsProtected() {
         let source = XcodeRuntimeSource(
             defaults: UserDefaults(suiteName: defaultsSuite)!,
             runner: NeverRunner()
         )
-        // 只有一个 iOS 27.0（就是「本平台最新版本」）。以前永远选不中。
+        // 只有一个 iOS 27.0（就是「本平台最新版本」）。不可勾选。
         let only = SimulatorRuntimeInfo(
             identifier: "C921E11F-A3CA-49B7-B19A-1B3250611292",
             runtimeIdentifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
@@ -239,11 +235,11 @@ final class XcodeSelectionTests: XCTestCase {
         )
         source.installForTesting([only])
 
-        XCTAssertTrue(source.selectableRuntimeIdentifiers.contains(only.identifier),
-                      "平台唯一/最新版本必须可以被勾选")
+        XCTAssertFalse(source.selectableRuntimeIdentifiers.contains(only.identifier),
+                      "平台唯一/最新版本不得进入计划")
         source.setRuntimeSelected(only.identifier, selected: true)
-        XCTAssertEqual(source.selectedRuntimeIdentifiers, [only.identifier])
-        XCTAssertEqual(source.takeDeletionIdentifiers(), [only.identifier])
+        XCTAssertTrue(source.selectedRuntimeIdentifiers.isEmpty)
+        XCTAssertTrue(source.takeDeletionIdentifiers().isEmpty)
 
         source.setRuntimeSelected(only.identifier, selected: false)
         XCTAssertTrue(source.selectedRuntimeIdentifiers.isEmpty)
@@ -299,13 +295,15 @@ final class XcodeSelectionTests: XCTestCase {
         }
         let older = runtime("OLD-RUNTIME", version: "26.4")
         let newest = runtime("NEW-RUNTIME", version: "27.0")
-        source.installForTesting([older, newest])
+        let oldest = runtime("OLDEST-RUNTIME", version: "26.1")
+        source.installForTesting([oldest, older, newest])
+        XCTAssertTrue(source.selectedRuntimeIdentifiers.isEmpty)
 
         source.setAllRuntimesSelected(true)
-        XCTAssertEqual(source.selectedRuntimeIdentifiers, ["OLD-RUNTIME", "NEW-RUNTIME"])
+        XCTAssertEqual(source.selectedRuntimeIdentifiers, ["OLDEST-RUNTIME", "OLD-RUNTIME"])
 
-        source.selectOnlyRuntime("NEW-RUNTIME")
-        XCTAssertEqual(source.selectedRuntimeIdentifiers, ["NEW-RUNTIME"])
+        source.selectOnlyRuntime("OLD-RUNTIME")
+        XCTAssertEqual(source.selectedRuntimeIdentifiers, ["OLD-RUNTIME"])
     }
 }
 

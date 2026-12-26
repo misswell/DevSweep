@@ -269,10 +269,6 @@ struct ContentView: View {
         pendingCleanupItems.contains { $0.kind.isNonRecoverable }
     }
 
-    private var pendingCleanupSize: SizeSummary {
-        SizeSummary.of(pendingCleanupItems)
-    }
-
     private var hasScanReport: Bool {
         store.lastReport != nil
     }
@@ -340,7 +336,7 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: store.transientNotice)
         .confirmationDialog(
-            pendingCleanupItems.count == 1 ? "确认清理这一项？" : "确认清理选中的项目？",
+            pendingCleanupItems.count == 1 ? "确认清理「\(pendingCleanupItems[0].name)」？" : "确认清理选中的项目？",
             isPresented: $showingConfirmation,
             titleVisibility: .visible
         ) {
@@ -353,11 +349,7 @@ struct ContentView: View {
                 pendingCleanupItems = []
             }
         } message: {
-            Text(
-                pendingCleanupIncludesNonRecoverable
-                    ? "将处理 \(pendingCleanupItems.count) 项，共 \(pendingCleanupSize.text)\(pendingCleanupSize.note.map { "（\($0)）" } ?? "")。部分项目会通过开发工具自己的清理命令执行，不会进入废纸篓；普通目录会移入废纸篓。"
-                    : "将处理 \(pendingCleanupItems.count) 项，共 \(pendingCleanupSize.text)\(pendingCleanupSize.note.map { "（\($0)）" } ?? "")。运行中的模拟器、未登记目录和手动项目不会自动删除。"
-            )
+            Text(verbatim: CleanupSelection.confirmation(for: pendingCleanupItems))
         }
         .sheet(item: $smartRequest) { request in
             SmartRuleSheet(request: request)
@@ -634,10 +626,9 @@ struct ContentView: View {
                             onCleanItems: { items in
                                 // Xcode 空间允许逐项选择 DeviceSupport/归档等 manual 条目；
                                 // 这条显式入口不做批量勾选的 risk 过滤，删除前仍逐项复核。
-                                store.cleanExplicitItems(ids: Set(items.map(\.id)))
-                            },
-                            onDeleteRuntimes: { identifiers in
-                                deleteSimulatorRuntimes(identifiers)
+                                store.cleanExplicitItems(ids: Set(items.map(\.id))) { report in
+                                    xcodeRuntimeSource.record(report)
+                                }
                             }
                         )
                     case .storageDiscovery:
@@ -1118,11 +1109,19 @@ struct ContentView: View {
             .disabled(!onlyLarge)
             .help("选择“只看大于”的文件大小阈值")
             Spacer()
-            Text("显示 \(items.count) 项 · 本页已选 \(scopedSelectedItems.count) 项")
+            let hidden = scopedSelectedItems.count - items.filter { $0.isSelected }.count
+            Text("显示 \(items.count) 项 · 本页已选 \(scopedSelectedItems.count) 项" + (hidden > 0 ? "（含隐藏 \(hidden) 项）" : ""))
+                .foregroundStyle(hidden > 0 ? Color.orange : Color.secondary)
                 .font(.caption)
-                .foregroundStyle(.secondary)
                 .help(outsideScopeNotice ?? "清理范围＝当前侧栏页面勾选的项目，过滤器不改变它")
             Menu {
+                Button("本页仅选可重建缓存") {
+                    onlySelected = false
+                    onlyQuickClean = false
+                    onlyLarge = false
+                    store.selectRecommended(in: scopedItems)
+                }
+                Divider()
                 Button("全选当前显示") {
                     store.setVisibleSelected(items, selected: true)
                 }
@@ -1189,28 +1188,9 @@ struct ContentView: View {
         store.categorySize("Xcode")
             + store.categorySize("CoreSimulator")
             + store.categorySize("XCTest")
-            + store.categorySize("Time Machine 快照")
-    }
-
-    /// Runtime 删除：先经过清理内核（删除前复核 + 删后轮询验证），
-    /// 结果回填给 XcodeRuntimeSource 逐条展示失败原因与兜底命令。
-    private func deleteSimulatorRuntimes(_ identifiers: [String]) {
-        guard !identifiers.isEmpty else { return }
-        let source = xcodeRuntimeSource
-        DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = SimulatorRuntimeCleaner.delete(
-                identifiers: identifiers,
-                runner: ProcessRunner.shared
-            )
-            DispatchQueue.main.async {
-                source.record(outcome, submitted: identifiers)
-                // Runtime 消失后设备行也会过期，让主扫描重新对齐。
-                if !outcome.removed.isEmpty {
-                    store.scan()
-                }
-                source.refresh()
-            }
-        }
+            + store.categorySize("XcodeLogs")
+            + store.categorySize("Xcode Logs")
+            + store.categorySize("Simulator")
     }
 
     private func categorySubtitle(_ category: String) -> String {
@@ -2034,7 +2014,7 @@ private struct MiniItemRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.checkbox)
-            .disabled(item.risk == .manual || item.kind == .temporaryArtifact || store.isScanning || store.isCleaning)
+            .disabled(!CleanupSelection.isBatchSelectable(item) || store.isScanning || store.isCleaning)
 
             Circle()
                 .fill(item.risk.color)
@@ -2114,7 +2094,7 @@ private struct MiniItemRow: View {
             } label: {
                 Label("复制路径", systemImage: "doc.on.doc")
             }
-            if item.kind == .temporaryArtifact {
+            if item.kind == .temporaryArtifact || ((item.kind == .simulatorDevice || item.kind == .simulatorRuntime) && item.canChooseInXcode) {
                 Divider()
                 Button(role: .destructive) {
                     onCleanup([item])
@@ -2250,7 +2230,7 @@ private struct CacheItemRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.checkbox)
-            .disabled(item.risk == .manual || item.kind == .temporaryArtifact || actionsDisabled)
+            .disabled(!CleanupSelection.isBatchSelectable(item) || actionsDisabled)
 
             Image(systemName: icon)
                 .font(.title3)

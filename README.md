@@ -2,7 +2,7 @@
 
 DevSweep 是一个原生 SwiftUI macOS 开发者缓存清理工具，面向 Xcode、Rust/Tauri、Node、SwiftPM、Cargo、Gradle、Maven、Python、Go、Flutter、VS Code、Cursor 以及 OpenAI Codex、OpenCode、Claude Code、Goose 等 AI agent 开发环境。
 
-当前版本为 0.1.87
+当前版本为 0.1.88
 
 ## 当前功能
 
@@ -30,8 +30,8 @@ DevSweep 是一个原生 SwiftUI macOS 开发者缓存清理工具，面向 Xcod
 - 增加 Claude Code Router 请求日志分类：识别 `~/.claude-code-router/app-data` 下按 UUID 分片的 `request-log-bodies` 和 `request-logs.sqlite`，按 24 小时保留窗口就地裁剪——删除过期日志行及其正文、清理已无任何日志引用的残留正文，并执行 VACUUM 回收 SQLite 空闲页和 WAL；不把目录整体移入废纸篓，最近 24 小时的日志和仍被引用的正文都会保留，默认不勾选且不能从废纸篓恢复。
 - 补充 npx、Ruby/Bundler、node-gyp、VS Code/Cursor 扩展安装包、前端工具链、云 CLI、Terraform/Helm、Cypress/Selenium 和多平台 Xcode DeviceSupport；系统级 CoreSimulator/Xcode 缓存只读展示为手动处理。
 - 补充 nvm、Volta、SonarQube、pnpm registry 元数据、SwiftPM XDG/旧缓存、Scala/sbt/Ivy/Coursier/Metals，以及 Instruments、SourceKitService 和 Xcode Previews 缓存；同时覆盖 Lingma、Trae CN、Windsurf、Zed、OpenCode Desktop、Nova 等开发工具的明确缓存叶子，并识别 NVM_DIR、VOLTA_HOME、SONAR_USER_HOME、COURSIER_CACHE 和 CocoaPods 自定义目录。
-- 新增「Xcode 空间」页：按 Xcode 自己的存储语义把十三类占用分成可重建 / 需确认 / 手动三档，每类带独立开关与逐项选择；开关、子项复选框与底部「已选」共用同一条判定（开关打开即整组勾选，取消最后一个子项时开关自动关闭，没有可勾选条目的分类开关置灰），不会再出现「开关是开、子项没勾」或「勾着却不计入已选」。可直接清理 DerivedData、各类 Xcode/模拟器/SwiftPM 缓存与日志，归档与 DeviceSupport 逐项勾选后移入废纸篓。模拟器 Runtime 经由 `xcrun simctl runtime delete` 删除，按平台保留最新版本并在行内提前说明，删除前重新核对清单、删除后轮询验证，失败逐条给出原因并可复制兜底命令；启动前检查 Xcode / 构建 / 测试进程，运行中只提示不阻断开。
-- Xcode 空间的每个分类行和展开后的每个缓存条目都提供「清理这一项」直接操作：分类行清理该分类全部条目，子项只清理当前条目，Runtime 只删除可实际删除的版本；所有直接操作先经过 Xcode / 构建 / 测试预检并再次确认，再走原有 FileIdentity、白名单和专用删除路径。DeviceSupport、归档等手动条目也能通过显式逐项操作清理，不会再出现勾选后被批量入口静默丢弃的情况。
+- 「Xcode 空间」按可重建、需确认和手动处理展示 13 类占用。点「查看设备」可优先核对设备名称、系统版本、上次使用时间、占用和删除影响。近 7 天用过或占用不足 100 MiB 的设备建议保留，闲置满 30 天或不可用的设备提示核对。没有使用记录不会被当作闲置。删除设备会永久移除其中的 App 和数据。仅需释放内存时，可在「后台进程」中关机并保留数据。
+- 普通列表和「Xcode 空间」支持仅选可重建缓存。分类清理只处理已选项，设备、运行时、归档与 DeviceSupport 要逐项确认。运行中、未登记或状态无法核实的设备受保护。设备与运行时共用扫描清单，运行时单独计量，保留平台最新版、有关联设备或依赖不明的版本。清理使用单个标识符调用 simctl，执行前复核、执行后验证，绝不直接删除设备目录或镜像。
 - 参考 PureMac 与 dusty 补齐扫描盲区：Safari / Brave / Arc 浏览器缓存，Slack / Discord / Signal / Telegram / Teams / Zoom / Spotify / Obsidian 的可重建缓存与更新安装包，Unity 导入缓存，以及 `~/Library/Mail Downloads` 邮件附件；Spotify 离线缓存与邮件附件标为「建议确认」，不默认勾选。Go 模块缓存仍由既有 `go/pkg/mod` 规则整体覆盖。
 - 新增「清空内容」清理语义：`~/Library/Caches`、`~/Library/Logs`、`~/.Trash`、`~/Downloads` 以清空子项的方式处理，目录本身保留，子项逐个移入废纸篓；一律默认不勾选，执行前重新核验目录身份与白名单，身份变化或目标不是目录时拒绝。
 - Time Machine 本地快照：扫描 `tmutil listlocalsnapshots`，逐条列出并可用 `tmutil deletelocalsnapshots` 删除；只处理 `com.apple.TimeMachine.*`，`com.apple.os.update-*` 更新回滚点永不进入候选；删除后重新列举确认真正消失（tmutil 可能返回 0 却没删），日期参数严格校验，永不默认勾选。
@@ -94,6 +94,8 @@ git push origin v<version>
 
 用 `swift test --filter FileDistributionTests` 检查发现页的 20 万条目快照。分批筛选后的排序、同名同大小条目的顺序及「其他」的数量、大小和下限标记应与完整排序一致。
 
+模拟器回归可用 `swift test --filter "Simulator|XcodeSelection|XcodeStorageOverview|XCTestActivity"`。覆盖旧勾选恢复、分类与逐项计划、活动变化、目录重定向、设备关联不明、镜像重复统计和删除后仍有登记等情况。测试使用临时目录与模拟命令，真实设备删除和镜像卸载未做破坏性验证。
+
 用 `swift test --filter 'AppResidue|TrashContentsCleanupTests'` 检查应用缓存与日志。微信月份或账号不匹配、日志近期写入、缓存混入其他文件、文件在用或占用未知时应跳过。用户日志目录混有发布 ZIP 或链接时，清空操作必须在移动第一项前拒绝。真机另需在具备容器读取权限的环境核对微信与网易云音乐的实际目录。
 
 应用缓存漏扫和误报回归可用 `swift test --filter ScannerCoverageTests`。覆盖应用多资料目录、更新包和解包目录、视频渲染中间帧、Colima 虚拟磁盘及开发临时工作区。账户存储、离线数据和符号链接保留原有保护。
@@ -131,7 +133,7 @@ DevSweep 的清理目录和安全策略依据各开发工具公开文件结构�
 
 ## 安全边界
 
-DevSweep 不会直接删除 Docker 虚拟磁盘、用户源码、Git 仓库、照片或文档，也不会把 `/`、`$HOME`、`$HOME/Library`、Desktop、Documents、Downloads 等危险根目录作为自动删除目标。Docker 镜像、容器、卷和 Build Cache 通过官方 CLI 清理，不能移入废纸篓，必须由用户逐项确认；只允许当前 Docker CLI 指向本机 Unix socket 或 localhost，拒绝远程 context；Docker.raw 只展示占用。AI Agent 只纳入可重建缓存、调试日志和更新下载，所有会话、项目、凭据、记忆、队列、配置、状态和仓库数据都排除在扫描规则之外。Claude Code Router 的请求日志只在原地按 24 小时窗口裁剪，清理范围始终由 `$HOME` 推导、不采用扫描结果里的路径，只接受 UUID 命名的正文文件，读不到日志库时直接跳过而不是按空结果删除。开发工具的 Electron 数据也只按明确应用和缓存叶子白名单识别，不扫描整个 Application Support，不触碰 IDE 用户数据、会话历史或工作区状态。删除项目生成物和模拟器设备会让下次构建/运行重新生成数据，可能需要重新下载依赖。运行测试、模拟器、Docker 构建或 agent 更新时，请先停止相关进程再处理对应资源。XCTestDevices 只自动清理明确以 UUID 命名的克隆设备：实际删除前会重新检测一次测试进程，空闲才放行，正在测试或状态不可知时一律拒绝；CoreSimulator 真实设备永远只通过 `xcrun simctl delete` 管理。
+DevSweep 不会直接删除 Docker 虚拟磁盘、用户源码、Git 仓库、照片或文档，也不会把 `/`、`$HOME`、`$HOME/Library`、Desktop、Documents、Downloads 等危险根目录作为自动删除目标。Docker 镜像、容器、卷和 Build Cache 通过官方 CLI 清理，不能移入废纸篓，必须由用户逐项确认；只允许当前 Docker CLI 指向本机 Unix socket 或 localhost，拒绝远程 context；Docker.raw 只展示占用。AI Agent 只纳入可重建缓存、调试日志和更新下载，所有会话、项目、凭据、记忆、队列、配置、状态和仓库数据都排除在扫描规则之外。Claude Code Router 的请求日志只在原地按 24 小时窗口裁剪，清理范围始终由 `$HOME` 推导、不采用扫描结果里的路径，只接受 UUID 命名的正文文件，读不到日志库时直接跳过而不是按空结果删除。开发工具的 Electron 数据也只按明确应用和缓存叶子白名单识别，不扫描整个 Application Support，不触碰 IDE 用户数据、会话历史或工作区状态。清理项目生成物后，下次构建可能需要重新下载依赖。重新创建设备不会恢复原有模拟器数据。运行测试、模拟器、Docker 构建或 agent 更新时，请先停止相关进程再处理对应资源。XCTestDevices 只自动清理明确以 UUID 命名的克隆设备：实际删除前会重新检测一次测试进程，空闲才放行，正在测试或状态不可知时一律拒绝；CoreSimulator 真实设备永远只通过 `xcrun simctl delete` 管理。
 
 ---
 

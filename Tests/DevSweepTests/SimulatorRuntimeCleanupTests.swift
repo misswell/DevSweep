@@ -95,6 +95,12 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
         var processList: String? = "1 /sbin/launchd\n123 /usr/bin/ps"
         /// `mount` 输出。
         var mountOutput = ""
+        /// `simctl list devices --json` 自定义输出；nil 时按当前 Runtime 生成空设备数组。
+        var deviceListOutput: String? = nil
+        /// 设备清单命令退出码。
+        var deviceListStatus: Int32 = 0
+        /// 设备清单命令无法启动。
+        var deviceListUnavailable = false
 
         private(set) var calls: [(executable: URL, arguments: [String])] = []
         private(set) var deletedIdentifiers: [String] = []
@@ -134,6 +140,16 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
             }
 
             // 其余调用一律是 simctl。
+            if arguments == SimulatorRuntimeCommand.deviceListArguments() {
+                guard !deviceListUnavailable else { return nil }
+                let payload = deviceListOutput ?? defaultDeviceListJSON()
+                let stderr = deviceListStatus == 0 ? "" : "device list failed\n"
+                return ProcessResult(status: deviceListStatus,
+                                     stdout: Data(payload.utf8),
+                                     stderr: Data(stderr.utf8),
+                                     timedOut: false)
+            }
+
             if arguments.prefix(2) == ["runtime", "delete"], arguments.count == 3 {
                 let id = arguments[2]
                 deletedIdentifiers.append(id)
@@ -168,6 +184,29 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
             return ProcessResult(status: 64, stdout: Data(), stderr: Data("unexpected".utf8), timedOut: false)
         }
 
+        /// 默认模拟 `simctl list devices --json`：每个已知 Runtime 都有空设备数组。
+        func defaultDeviceListJSON() -> String {
+            let rawRuntimes: [SimulatorRuntimeInfo]
+            if dynamicJSON {
+                rawRuntimes = SimulatorRuntimeListParser.parseJSON(SimulatorRuntimeCleanupTests.realJSONFixture) ?? []
+            } else if let fixtureJSON {
+                rawRuntimes = SimulatorRuntimeListParser.parseJSON(fixtureJSON) ?? []
+            } else {
+                rawRuntimes = []
+            }
+
+            var seen: Set<String> = []
+            let entries = rawRuntimes.filter { liveIDs.contains($0.identifier) }.compactMap { runtime -> String? in
+                guard let runtimeIdentifier = runtime.runtimeIdentifier?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !runtimeIdentifier.isEmpty,
+                      seen.insert(runtimeIdentifier).inserted
+                else { return nil }
+                return "\"\(runtimeIdentifier)\":[]"
+            }
+            return "{\"devices\":{" + entries.joined(separator: ",") + "}}"
+        }
+
         /// 按存活集合裁剪任意 JSON（三种形状都走 parseJSON 后重建根 map）。
         static func pruned(_ json: String, liveIDs: Set<String>) -> String {
             guard let parsed = SimulatorRuntimeListParser.parseJSON(json) else { return json }
@@ -175,6 +214,7 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
             guard !kept.isEmpty else { return "{}" }
             let objects = kept.map { runtime in
                 "\"\(runtime.identifier)\" : {\"identifier\":\"\(runtime.identifier)\"," +
+                "\"runtimeIdentifier\":\"\(runtime.runtimeIdentifier ?? "")\"," +
                 "\"platformIdentifier\":\"\(runtime.platformIdentifier ?? "")\"," +
                 "\"version\":\"\(runtime.version)\",\"deletable\":true," +
                 "\"sizeBytes\":\(runtime.sizeBytes ?? 0),\"state\":\"\(runtime.state ?? "Ready")\"}"
@@ -623,18 +663,21 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
             "build" : "23F77", "deletable" : true,
             "identifier" : "10DA06ED-69CE-43AC-BC36-998873EBD095",
             "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "runtimeIdentifier" : "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
             "sizeBytes" : 100, "state" : "Ready", "version" : "26.5"
           },
           "C921E11F-A3CA-49B7-B19A-1B3250611292" : {
             "build" : "24A5370g", "deletable" : true,
             "identifier" : "C921E11F-A3CA-49B7-B19A-1B3250611292",
             "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "runtimeIdentifier" : "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
             "sizeBytes" : 200, "state" : "Ready", "version" : "27.0"
           },
           "OLD-RUNTIME-0000" : {
             "build" : "22A100", "deletable" : true,
             "identifier" : "OLD-RUNTIME-0000",
             "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "runtimeIdentifier" : "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
             "sizeBytes" : 300, "state" : "Ready", "version" : "26.0"
           }
         }
@@ -712,6 +755,7 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
                     runner.fixtureJSON = """
                     {"\(Self.ios270ID)": {"identifier": "\(Self.ios270ID)",
                      "platformIdentifier": "com.apple.platform.iphonesimulator",
+                     "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
                      "version": "27.0", "deletable": true, "sizeBytes": 200, "state": "Ready"}}
                     """
                     runner.liveIDs = Set([Self.ios270ID])
@@ -778,6 +822,332 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
         XCTAssertEqual(outcome.failures.map(\.id), [Self.ios265ID])
         XCTAssertTrue(outcome.failures.first?.message.contains("删除前无法确认 Runtime 列表") ?? false,
                       outcome.failures.first?.message ?? "")
+    }
+
+    // MARK: - 删除前活动与关联设备复核
+
+    func testDeleteRechecksActivityAndRejectsUnknownOrBuildOrTest() {
+        let blockedCases: [(String?, String)] = [
+            (nil, "无法确认"),
+            ("garbage without pid", "无法确认"),
+            ("1 /sbin/launchd\n501 /Applications/Xcode.app/Contents/MacOS/Xcode\n"
+                + "502 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
+             "构建或测试"),
+            ("1 /sbin/launchd\n501 /Applications/Xcode.app/Contents/MacOS/Xcode\n"
+                + "502 /Applications/Xcode.app/Contents/Developer/usr/bin/xctest",
+             "构建或测试")
+        ]
+
+        for (processList, expectedMessage) in blockedCases {
+            let runner = Runner()
+            runner.processList = processList
+            let outcome = SimulatorRuntimeCleaner.delete(
+                identifiers: [Self.ios265ID],
+                runner: runner,
+                protection: openProtection,
+                verificationTimeout: 0.2,
+                pollInterval: 0,
+                sleep: { _ in }
+            )
+
+            XCTAssertTrue(runner.deletedIdentifiers.isEmpty, "活动状态不明或构建/测试中不能删除")
+            XCTAssertEqual(outcome.failures.map(\.id), [Self.ios265ID])
+            let message = outcome.failures.first?.message ?? ""
+            XCTAssertTrue(message.contains(expectedMessage), message)
+            XCTAssertTrue(outcome.removed.isEmpty)
+            XCTAssertTrue(outcome.remaining.isEmpty)
+            XCTAssertTrue(runner.calls.contains { $0.executable.path == "/bin/ps" },
+                          "删除前必须通过 ps 重查活动")
+        }
+    }
+
+    func testDeleteAllowsSingleRunningXcode() {
+        let runner = Runner()
+        runner.processList = "1 /sbin/launchd\n501 /Applications/Xcode.app/Contents/MacOS/Xcode"
+
+        let outcome = SimulatorRuntimeCleaner.delete(
+            identifiers: [Self.ios265ID],
+            runner: runner,
+            protection: openProtection,
+            verificationTimeout: 1,
+            pollInterval: 0,
+            sleep: { _ in }
+        )
+
+        XCTAssertEqual(runner.deletedIdentifiers, [Self.ios265ID], "单开 Xcode 仍允许删除旧 Runtime")
+        XCTAssertTrue(outcome.isSuccess, "\(outcome.failures)")
+        XCTAssertTrue(runner.calls.contains { $0.executable.path == "/bin/ps" })
+        XCTAssertTrue(runner.calls.contains {
+            $0.arguments == SimulatorRuntimeCommand.deviceListArguments()
+        })
+    }
+
+    func testDeleteRejectsAssociatedDevicesInShutdownAndBootedStates() {
+        for state in ["Shutdown", "Booted"] {
+            let runner = Runner()
+            runner.deviceListOutput = """
+            {"devices": {
+              "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+                {"udid": "11111111-2222-3333-4444-555555555555",
+                 "name": "iPhone 16 Pro", "state": "\(state)"}
+              ]
+            }}
+            """
+
+            let outcome = SimulatorRuntimeCleaner.delete(
+                identifiers: [Self.ios265ID],
+                runner: runner,
+                protection: openProtection,
+                verificationTimeout: 0.2,
+                pollInterval: 0,
+                sleep: { _ in }
+            )
+
+            XCTAssertTrue(runner.deletedIdentifiers.isEmpty, "\(state) 设备也应阻止删除关联 Runtime")
+            XCTAssertEqual(outcome.failures.map(\.id), [Self.ios265ID])
+            let message = outcome.failures.first?.message ?? ""
+            XCTAssertTrue(message.contains("关联模拟器设备"), message)
+            XCTAssertTrue(message.contains("iPhone 16 Pro"), message)
+            XCTAssertTrue(message.contains(state), message)
+            XCTAssertTrue(message.contains("单独"), message)
+            XCTAssertTrue(outcome.removed.isEmpty)
+            XCTAssertTrue(outcome.remaining.isEmpty)
+        }
+    }
+
+    func testDeleteAllowsWhenExactRuntimeHasNoDevicesEvenIfOtherRuntimeDoes() {
+        let runner = Runner()
+        runner.deviceListOutput = """
+        {"devices": {
+          "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+            {"udid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+             "name": "iPhone 17 Pro", "state": "Booted"}
+          ],
+          "com.apple.CoreSimulator.SimRuntime.iOS-26-5": []
+        }}
+        """
+
+        let outcome = SimulatorRuntimeCleaner.delete(
+            identifiers: [Self.ios265ID],
+            runner: runner,
+            protection: openProtection,
+            verificationTimeout: 1,
+            pollInterval: 0,
+            sleep: { _ in }
+        )
+
+        XCTAssertEqual(runner.deletedIdentifiers, [Self.ios265ID],
+                       "其它 Runtime 的设备不能阻止精确匹配的无设备 Runtime")
+        XCTAssertTrue(outcome.isSuccess, "\(outcome.failures)")
+    }
+
+    func testDeleteFailsClosedWhenDeviceListFailsOrIsInvalid() {
+        func assertBlocked(
+            _ runner: Runner,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) {
+            let outcome = SimulatorRuntimeCleaner.delete(
+                identifiers: [Self.ios265ID],
+                runner: runner,
+                protection: openProtection,
+                verificationTimeout: 0.2,
+                pollInterval: 0,
+                sleep: { _ in }
+            )
+            XCTAssertTrue(runner.deletedIdentifiers.isEmpty,
+                          "设备清单不可确认时不得发送删除命令", file: file, line: line)
+            XCTAssertEqual(outcome.failures.map(\.id), [Self.ios265ID],
+                           file: file, line: line)
+            let message = outcome.failures.first?.message ?? ""
+            XCTAssertTrue(message.contains("关联模拟器设备"), message, file: file, line: line)
+            XCTAssertTrue(outcome.removed.isEmpty, file: file, line: line)
+            XCTAssertTrue(outcome.remaining.isEmpty, file: file, line: line)
+        }
+
+        let unavailable = Runner()
+        unavailable.deviceListUnavailable = true
+        assertBlocked(unavailable)
+
+        let failing = Runner()
+        failing.deviceListStatus = 1
+        assertBlocked(failing)
+
+        let invalidOutputs = [
+            "",
+            "not json",
+            "{}",
+            #"{"devices":[]}"#,
+            #"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-5":{"udid":"X"}}}"#,
+            #"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"name":"iPhone","state":"Shutdown"}]}}"#
+        ]
+        for output in invalidOutputs {
+            let runner = Runner()
+            runner.deviceListOutput = output
+            assertBlocked(runner)
+        }
+    }
+
+    func testDeleteRejectsRuntimeWithoutExactRuntimeIdentifier() {
+        let runner = Runner()
+        runner.useFixture("""
+        {
+          "OLD-NO-RUNTIME-ID" : {
+            "deletable" : true,
+            "identifier" : "OLD-NO-RUNTIME-ID",
+            "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "sizeBytes" : 100, "state" : "Ready", "version" : "26.0"
+          },
+          "\(Self.ios270ID)" : {
+            "deletable" : true,
+            "identifier" : "\(Self.ios270ID)",
+            "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "runtimeIdentifier" : "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
+            "sizeBytes" : 200, "state" : "Ready", "version" : "27.0"
+          }
+        }
+        """)
+
+        let outcome = SimulatorRuntimeCleaner.delete(
+            identifiers: ["OLD-NO-RUNTIME-ID"],
+            runner: runner,
+            protection: openProtection,
+            verificationTimeout: 0.2,
+            pollInterval: 0,
+            sleep: { _ in }
+        )
+
+        XCTAssertTrue(runner.deletedIdentifiers.isEmpty, "缺少确切 runtimeIdentifier 时不能确认设备")
+        XCTAssertEqual(outcome.failures.map(\.id), ["OLD-NO-RUNTIME-ID"])
+        let message = outcome.failures.first?.message ?? ""
+        XCTAssertTrue(message.contains("runtimeIdentifier"), message)
+        XCTAssertTrue(message.contains("已保留"), message)
+        XCTAssertTrue(outcome.removed.isEmpty)
+        XCTAssertTrue(outcome.remaining.isEmpty)
+    }
+
+    func testDeleteRejectsDeviceListWithoutExactRuntimeEntry() {
+        for output in [
+            #"{"devices":{}}"#,
+            #"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[]}}"#
+        ] {
+            let runner = Runner()
+            runner.deviceListOutput = output
+
+            let outcome = SimulatorRuntimeCleaner.delete(
+                identifiers: [Self.ios265ID],
+                runner: runner,
+                protection: openProtection,
+                verificationTimeout: 0.2,
+                pollInterval: 0,
+                sleep: { _ in }
+            )
+
+            XCTAssertTrue(runner.deletedIdentifiers.isEmpty,
+                          "设备清单缺少确切 runtimeIdentifier 时不能删除")
+            XCTAssertEqual(outcome.failures.map(\.id), [Self.ios265ID])
+            let message = outcome.failures.first?.message ?? ""
+            XCTAssertTrue(message.contains("没有确切 runtimeIdentifier"), message)
+            XCTAssertTrue(message.contains("关联模拟器设备"), message)
+            XCTAssertTrue(outcome.removed.isEmpty)
+            XCTAssertTrue(outcome.remaining.isEmpty)
+        }
+    }
+
+    func testDeleteSkipsExtraChecksForProtectedItems() {
+        let latestRunner = Runner()
+        let latestOutcome = SimulatorRuntimeCleaner.delete(
+            identifiers: [Self.ios270ID],
+            runner: latestRunner,
+            protection: openProtection,
+            verificationTimeout: 0.2,
+            pollInterval: 0,
+            sleep: { _ in }
+        )
+
+        let protectedRunner = Runner()
+        let protection = SimulatorRuntimeProtection(
+            protectedIdentifiers: [Self.ios265ID],
+            protectedRoots: []
+        )
+        let protectedOutcome = SimulatorRuntimeCleaner.delete(
+            identifiers: [Self.ios265ID],
+            runner: protectedRunner,
+            protection: protection,
+            verificationTimeout: 0.2,
+            pollInterval: 0,
+            sleep: { _ in }
+        )
+
+        XCTAssertTrue(latestRunner.deletedIdentifiers.isEmpty)
+        XCTAssertTrue(protectedRunner.deletedIdentifiers.isEmpty)
+        XCTAssertEqual(latestOutcome.failures.map(\.id), [Self.ios270ID])
+        XCTAssertEqual(protectedOutcome.failures.map(\.id), [Self.ios265ID])
+
+        for runner in [latestRunner, protectedRunner] {
+            XCTAssertTrue(runner.calls.contains {
+                $0.arguments == SimulatorRuntimeCommand.listArguments()
+            })
+            XCTAssertFalse(runner.calls.contains { $0.executable.path == "/bin/ps" },
+                           "原保护项不应额外检查 Xcode/测试活动")
+            XCTAssertFalse(runner.calls.contains {
+                $0.arguments == SimulatorRuntimeCommand.deviceListArguments()
+            }, "原保护项不应额外读取设备清单")
+        }
+    }
+
+    func testDeleteOnlyBlocksRuntimeWithAssociatedDevices() {
+        let blockedID = "OLD-RUNTIME-260"
+        let allowedID = "OLD-RUNTIME-261"
+        let runner = Runner()
+        runner.useFixture("""
+        {
+          "\(blockedID)" : {
+            "deletable" : true, "identifier" : "\(blockedID)",
+            "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "runtimeIdentifier" : "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+            "sizeBytes" : 100, "state" : "Ready", "version" : "26.0"
+          },
+          "\(allowedID)" : {
+            "deletable" : true, "identifier" : "\(allowedID)",
+            "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "runtimeIdentifier" : "com.apple.CoreSimulator.SimRuntime.iOS-26-1",
+            "sizeBytes" : 200, "state" : "Ready", "version" : "26.1"
+          },
+          "\(Self.ios270ID)" : {
+            "deletable" : true, "identifier" : "\(Self.ios270ID)",
+            "platformIdentifier" : "com.apple.platform.iphonesimulator",
+            "runtimeIdentifier" : "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
+            "sizeBytes" : 300, "state" : "Ready", "version" : "27.0"
+          }
+        }
+        """)
+        runner.deviceListOutput = """
+        {"devices": {
+          "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+            {"udid": "11111111-2222-3333-4444-555555555555",
+             "name": "iPhone 16", "state": "Booted"}
+          ],
+          "com.apple.CoreSimulator.SimRuntime.iOS-26-1": []
+        }}
+        """
+
+        let outcome = SimulatorRuntimeCleaner.delete(
+            identifiers: [blockedID, allowedID],
+            runner: runner,
+            protection: openProtection,
+            verificationTimeout: 1,
+            pollInterval: 0,
+            sleep: { _ in }
+        )
+
+        XCTAssertEqual(runner.deletedIdentifiers, [allowedID], "被拦截项不能发送删除命令")
+        XCTAssertEqual(outcome.failures.map(\.id), [blockedID])
+        XCTAssertTrue(outcome.failures.first?.message.contains("关联模拟器设备") ?? false,
+                      outcome.failures.first?.message ?? "")
+        XCTAssertEqual(outcome.removed, [allowedID])
+        XCTAssertTrue(outcome.remaining.isEmpty)
+        XCTAssertFalse(outcome.isSuccess)
     }
 
     // MARK: - installedRuntimes 兜底
@@ -848,6 +1218,15 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
                        .idle)
     }
 
+    func testResidentDaemonAloneDoesNotBlockCleanup() {
+        let daemon = "1 /sbin/launchd\n501 /usr/libexec/testmanagerd"
+        XCTAssertEqual(XcodeActivityInspector.runningActivity(processList: daemon), .idle)
+        XCTAssertEqual(XcodeActivityInspector.runningActivity(processList: daemon + "\ninvalid"), .unknown)
+        let runner = "/Applications/Sample.xctrunner"
+        XCTAssertEqual(XcodeActivityInspector.runningActivity(processList: daemon + "\n502 " + runner),
+                       .buildOrTestRunning(runner))
+    }
+
     func testActivityInspectorReturnsUnknownWhenProcessListUnavailable() {
         XCTAssertEqual(XcodeActivityInspector.runningActivity(processList: nil), .unknown)
         XCTAssertEqual(XcodeActivityInspector.runningActivity(processList: ""), .unknown)
@@ -879,6 +1258,11 @@ final class SimulatorRuntimeCleanupTests: XCTestCase {
         XCTAssertTrue(XcodeActivity.buildOrTestRunning("xcodebuild").isBusy)
         XCTAssertFalse(XcodeActivity.unknown.isBusy)
         XCTAssertNotNil(XcodeActivity.unknown.hint)
+        XCTAssertNil(XcodeActivity.idle.runtimeDeletionBlockReason)
+        XCTAssertNil(XcodeActivity.xcodeRunning("Xcode").runtimeDeletionBlockReason,
+                     "单开 Xcode 不阻止删除 Runtime")
+        XCTAssertNotNil(XcodeActivity.buildOrTestRunning("xcodebuild").runtimeDeletionBlockReason)
+        XCTAssertNotNil(XcodeActivity.unknown.runtimeDeletionBlockReason)
         for activity in [XcodeActivity.xcodeRunning("X"), .buildOrTestRunning("Y"), .unknown] {
             XCTAssertNotNil(activity.hint)
             XCTAssertFalse(activity.hint?.contains("!") ?? false)

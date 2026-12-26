@@ -12,10 +12,17 @@ final class SimulatorQuickCleanTests: XCTestCase {
         var failListing = false
         var failProcessList = false
         var failDelete = false
+        var failVerificationList = false
+        var keepDeviceAfterDelete = false
+        var includeDataPath = true
         var onList: (() -> Void)?
         var deletes: [[String]] = []
+        var listCalls = 0
         var path = ""
         var deviceID = "00EADC08-A9A0-4820-BEC3-E4EA016ECB15"
+        private var deleteAttempted = false
+        private var deviceRemoved = false
+
         func run(executable: URL, arguments: [String], environment: [String: String]?, timeout: TimeInterval) -> ProcessResult? {
             if executable.path == "/bin/ps" {
                 if failProcessList { return nil }
@@ -23,22 +30,31 @@ final class SimulatorQuickCleanTests: XCTestCase {
             }
             if arguments.prefix(2) == ["simctl", "delete"] {
                 deletes.append(arguments)
-                return ProcessResult(status: failDelete ? 1 : 0, stdout: Data(), stderr: Data(), timedOut: false)
+                if failDelete {
+                    return ProcessResult(status: 1, stdout: Data(), stderr: Data(), timedOut: false)
+                }
+                deleteAttempted = true
+                if !keepDeviceAfterDelete { deviceRemoved = true }
+                return ProcessResult(status: 0, stdout: Data(), stderr: Data(), timedOut: false)
             }
-            if failListing { return nil }
+            listCalls += 1
+            if failListing || (deleteAttempted && failVerificationList) { return nil }
             onList?()
-            let devices: [[String: String]] = missing ? [] : [
-                ["udid": deviceID, "name": "iPhone", "state": state, "dataPath": path]
-            ]
+            var devices: [[String: Any]] = []
+            if !missing && !deviceRemoved {
+                var device: [String: Any] = ["udid": deviceID, "name": "iPhone", "state": state]
+                if includeDataPath { device["dataPath"] = path }
+                devices = [device]
+            }
             let data = try! JSONSerialization.data(withJSONObject: ["devices": ["iOS-27-0": devices]])
             return ProcessResult(status: 0, stdout: data, stderr: Data(), timedOut: false)
         }
     }
 
-    private func fixture() throws -> (URL, URL, Runner, CacheItem, DeletionContext) {
+    private func fixture(withData: Bool = true) throws -> (URL, URL, Runner, CacheItem, DeletionContext) {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
         let path = home.appendingPathComponent("Library/Developer/CoreSimulator/Devices/\(udid)")
-        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: withData ? path.appendingPathComponent("data") : path, withIntermediateDirectories: true)
         let runner = Runner()
         runner.path = path.appendingPathComponent("data").path
         let item = CacheItem(category: "CoreSimulator", name: "iPhone", path: path, size: 10,
@@ -59,7 +75,58 @@ final class SimulatorQuickCleanTests: XCTestCase {
         XCTAssertTrue(report.failures.isEmpty)
         XCTAssertEqual(report.removed.count, 1)
         XCTAssertEqual(runner.deletes, [["simctl", "delete", udid]])
+        XCTAssertEqual(runner.listCalls, 2)
         XCTAssertTrue(FileManager.default.fileExists(atPath: path.path), "The fake command never deletes real simulator data")
+    }
+
+    func testDeleteVerificationFailureIsNotReportedAsSuccessAndNeverRepeatsDelete() throws {
+        for scenario in ["stillPresent", "verificationUnavailable", "deleteFailed"] {
+            let (home, _, runner, item, context) = try fixture()
+            defer { try? FileManager.default.removeItem(at: home) }
+            switch scenario {
+            case "stillPresent": runner.keepDeviceAfterDelete = true
+            case "verificationUnavailable": runner.failVerificationList = true
+            default: runner.failDelete = true
+            }
+            XCTAssertThrowsError(try SimulatorCleanupExecutor(runner: runner).delete(item, context: context)) { error in
+                switch scenario {
+                case "stillPresent":
+                    XCTAssertEqual(error as? SimulatorCleanupError, SimulatorCleanupError.stillPresent)
+                case "verificationUnavailable":
+                    XCTAssertEqual(error as? SimulatorCleanupError, SimulatorCleanupError.verificationUnavailable)
+                default:
+                    XCTAssertEqual(error as? SimulatorCleanupError, SimulatorCleanupError.deleteFailed)
+                }
+            }
+            XCTAssertEqual(runner.deletes, [["simctl", "delete", udid]], scenario)
+            XCTAssertEqual(runner.listCalls, scenario == "deleteFailed" ? 1 : 2, scenario)
+        }
+    }
+
+    func testRedirectedDataOrMissingDataPathNeverDeletes() throws {
+        for scenario in ["redirected", "brokenLink", "missing", "absentDirectory"] {
+            let (home, path, runner, item, context) = try fixture(withData: false)
+            defer { try? FileManager.default.removeItem(at: home) }
+            if scenario == "redirected" {
+                let destination = home.appendingPathComponent("redirected-data")
+                try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(
+                    at: path.appendingPathComponent("data"), withDestinationURL: destination
+                )
+            } else if scenario == "brokenLink" {
+                try FileManager.default.createSymbolicLink(
+                    at: path.appendingPathComponent("data"),
+                    withDestinationURL: home.appendingPathComponent("missing-data")
+                )
+            } else if scenario == "missing" {
+                runner.includeDataPath = false
+            }
+            XCTAssertThrowsError(try SimulatorCleanupExecutor(runner: runner).delete(item, context: context)) { error in
+                XCTAssertEqual(error as? SimulatorCleanupError, SimulatorCleanupError.invalidTarget, scenario)
+            }
+            XCTAssertTrue(runner.deletes.isEmpty, scenario)
+            XCTAssertEqual(runner.listCalls, 1, scenario)
+        }
     }
 
     func testBootedUnknownMissingAndUnavailableDevicesNeverDelete() throws {

@@ -194,10 +194,9 @@ final class XcodeStorageOverviewTests: XCTestCase {
     /// 对齐参考实现 XcodeCacheCleaner 的 `includedInOneTapClean`：默认打开的开关
     /// 与默认关闭的开关必须逐类一致。这个映射错一位，用户就会在没点过任何开关的
     /// 情况下多清理或少清理一整类占用。
-    func testDefaultSwitchMatchesReferenceIncludedInOneTapClean() {
+    func testDefaultSwitchExcludesIrreversibleTargets() {
         let shouldBeOn: Set<XcodeStorageCategory> = [
-            .derivedData, .xcodeCaches, .simulatorLogsCaches, .swiftUIPreviews,
-            .unavailableSimulators, .runtimes
+            .derivedData, .xcodeCaches, .simulatorLogsCaches, .swiftUIPreviews
         ]
         for category in XcodeStorageCategory.allCases {
             XCTAssertEqual(category.defaultSwitchOn, shouldBeOn.contains(category),
@@ -208,9 +207,9 @@ final class XcodeStorageOverviewTests: XCTestCase {
         XCTAssertFalse(XcodeStorageCategory.simulatorDevices.allowsAutomaticClean)
         XCTAssertFalse(XcodeStorageCategory.archives.allowsAutomaticClean)
         XCTAssertFalse(XcodeStorageCategory.deviceSupport.allowsAutomaticClean)
-        // 参考实现里 runtimes / unavailableSimulators 的 includedInOneTapClean 是 true。
-        XCTAssertTrue(XcodeStorageCategory.runtimes.defaultSwitchOn)
-        XCTAssertTrue(XcodeStorageCategory.unavailableSimulators.defaultSwitchOn)
+        XCTAssertFalse(XcodeStorageCategory.unavailableSimulators.allowsAutomaticClean)
+        XCTAssertFalse(XcodeStorageCategory.runtimes.defaultSwitchOn)
+        XCTAssertFalse(XcodeStorageCategory.unavailableSimulators.defaultSwitchOn)
         // 设备日志、产品缓存、Xcode 日志、SwiftPM 在参考实现里都是 false。
         for c in [XcodeStorageCategory.deviceLogs, .xcodeProducts, .xcodeLogs,
                   .swiftPM, .archives, .deviceSupport, .simulatorDevices] {
@@ -333,7 +332,7 @@ final class XcodeStorageOverviewTests: XCTestCase {
         XCTAssertEqual(emptyRows.count, 13)
         XCTAssertEqual(emptyRows.map(\.title), [
             "DerivedData", "Xcode 缓存", "模拟器日志/缓存", "SwiftUI 预览",
-            "模拟器设备（清空数据）", "不可用模拟器", "iOS DeviceSupport", "设备日志",
+            "模拟器设备", "不可用模拟器", "iOS DeviceSupport", "设备日志",
             "Xcode 产品缓存", "归档", "Xcode 日志", "SwiftPM 缓存", "模拟器 Runtime"
         ])
         XCTAssertEqual(emptyRows.map(\.id), XcodeStorageCategory.allCases.map {
@@ -423,7 +422,7 @@ final class XcodeStorageOverviewTests: XCTestCase {
 
         // 抽样核对具体行。
         let byTitle = Dictionary(uniqueKeysWithValues: rows.map { ($0.title, $0) })
-        XCTAssertEqual(byTitle["模拟器设备（清空数据）"]?.itemIDs, [device.id])
+        XCTAssertEqual(byTitle["模拟器设备"]?.itemIDs, [device.id])
         XCTAssertEqual(byTitle["模拟器日志/缓存"]?.sizeBytes, 700)
         XCTAssertEqual(byTitle["不可用模拟器"]?.itemIDs, [orphan.id],
                        "只有未登记设备进「不可用模拟器」行")
