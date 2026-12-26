@@ -250,7 +250,7 @@ struct CacheScanner {
                 items += caches.compactMap { cache in
                     makeItem(category: "测试产物", name: cache.name, path: cache.path,
                              risk: .review, note: cache.note, collector: &collector, progress: progress,
-                             kind: .temporaryArtifact, measurement: sizes[cache.path.standardizedFileURL.path])
+                             kind: cache.kind, measurement: sizes[cache.path.standardizedFileURL.path])
                 }
             }
         }
@@ -324,7 +324,7 @@ struct CacheScanner {
                 .map { $0.path.standardizedFileURL.path }
         )
         let temporaryPaths = Set(items.filter {
-            $0.kind == .temporaryWorkspace || $0.kind == .temporaryArtifact
+            $0.kind == .temporaryWorkspace || $0.kind == .temporaryCache || $0.kind == .temporaryArtifact
         }.map { $0.path.standardizedFileURL.path })
         let candidates = items.enumerated()
             .sorted {
@@ -804,7 +804,7 @@ struct CacheScanner {
             return makeItem(
                 category: "测试产物", name: artifact.name,
                 path: artifact.path, risk: .review, note: artifact.note,
-                collector: &collector, progress: progress, kind: .temporaryArtifact,
+                collector: &collector, progress: progress, kind: artifact.kind,
                 measurement: measured, includeUnmeasured: true
             )
         }
@@ -815,7 +815,7 @@ struct CacheScanner {
                     category: "测试产物", name: "临时产物 · \(artifact.lastPathComponent)",
                     path: artifact, risk: .review,
                     note: "已识别的可重建构建或基准测试产物；清理前会复核工作区是否仍在使用",
-                    collector: &collector, progress: progress, kind: .temporaryArtifact,
+                    collector: &collector, progress: progress, kind: TemporaryWorkspace.workspaceArtifactKind(artifact),
                     measurement: measured, includeUnmeasured: true
                 )
             }
@@ -3200,7 +3200,8 @@ struct CacheCleaner {
         temporaryWorkspaceRoot: URL = TemporaryWorkspace.systemRoot,
         temporaryWorkspaceProcessRunner: ProcessRunning = ProcessRunner.shared,
         smartRules: [String: SmartRule] = [:],
-        smartActivity: SmartActivity = SmartActivity()
+        smartActivity: SmartActivity = SmartActivity(),
+        temporaryXcodeActivity: () -> XcodeActivity = { XcodeActivityInspector.runningActivity(runner: ProcessRunner.shared) }
     ) -> CleanupReport {
         var removed: [CacheItem] = []
         var failures: [(CacheItem, String)] = []
@@ -3260,10 +3261,11 @@ struct CacheCleaner {
                     }
                     try DeletionValidator.validate(item: item, context: context)
                     try trashExecutor.trash(item.path)
-                case .temporaryArtifact:
+                case .temporaryCache, .temporaryArtifact:
                     try TemporaryWorkspace.validateArtifact(
                         item.path, within: temporaryWorkspaceRoot, home: context.home,
-                        processRunner: temporaryWorkspaceProcessRunner
+                        cacheOnly: item.kind == .temporaryCache, processRunner: temporaryWorkspaceProcessRunner,
+                        xcodeActivity: temporaryXcodeActivity
                     )
                     try DeletionValidator.validate(item: item, context: context)
                     try trashExecutor.trash(item.path)
@@ -4129,7 +4131,7 @@ final class DevSweepStore: ObservableObject {
                 rejected += 1
                 continue
             }
-            if kind == .directory || kind == .updateArchive || kind == .cargoBuildFile {
+            if kind == .directory || kind == .temporaryCache || kind == .updateArchive || kind == .cargoBuildFile {
                 guard !QuickCleanInspector.isReservedPath(item.path, home: home),
                       (try? DeletionValidator.validateQuickCleanRegistration(
                         path: item.path, allowRegularFile: kind == .updateArchive || kind == .cargoBuildFile

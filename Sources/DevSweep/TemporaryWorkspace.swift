@@ -5,15 +5,15 @@ enum TemporaryWorkspace {
     static let systemRoot = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
     private static let fileManager = FileManager.default
     private static let derivedDataCaches: Set<String> = [
-        "Build", "ModuleCache.noindex", "CompilationCache.noindex",
+        "Index.noindex", "ModuleCache.noindex", "CompilationCache.noindex",
         "SDKStatCaches.noindex", "SDKExplicitPrecompiledModules"
     ]
-    private static let standaloneCacheNames = derivedDataCaches.subtracting(["Build"]).union(["Index.noindex"])
 
     struct XcodeArtifact {
         let path: URL
         let name: String
         let note: String
+        var kind: CleanupKind = .temporaryArtifact
     }
 
     static func standaloneXcodeArtifacts(at directory: URL) -> [XcodeArtifact] {
@@ -31,28 +31,32 @@ enum TemporaryWorkspace {
         }.flatMap { xcodeArtifacts(at: $0, cachesOnly: true) }
     }
 
+    private static func hasXcodeWorkspace(_ directory: URL) -> Bool {
+        guard let workspace = readPlist(in: directory, named: "info.plist")?["WorkspacePath"] as? String,
+              workspace.hasPrefix("/") else { return false }
+        return ["xcodeproj", "xcworkspace"].contains(URL(fileURLWithPath: workspace).pathExtension.lowercased())
+    }
+
     private static func xcodeArtifacts(at directory: URL, cachesOnly: Bool) -> [XcodeArtifact] {
         guard isOwnedDirectory(directory, onVolumeOf: directory.deletingLastPathComponent()) else { return [] }
         if directory.pathExtension.lowercased() == "xcresult" {
             return testResult(at: directory).map { [$0] } ?? []
         }
-        guard let workspace = readPlist(in: directory, named: "info.plist")?["WorkspacePath"] as? String,
-              workspace.hasPrefix("/"),
-              ["xcodeproj", "xcworkspace"].contains(URL(fileURLWithPath: workspace).pathExtension.lowercased())
-        else { return [] }
+        guard hasXcodeWorkspace(directory) else { return [] }
 
         let label = cachesOnly
             ? "\(directory.deletingLastPathComponent().lastPathComponent) · \(directory.lastPathComponent)"
             : directory.lastPathComponent
         let caches = children(of: directory).filter {
-            standaloneCacheNames.contains($0.lastPathComponent) && isOwnedDirectory($0, onVolumeOf: directory)
+            derivedDataCaches.contains($0.lastPathComponent) && isOwnedDirectory($0, onVolumeOf: directory)
         }
         let build = directory.appendingPathComponent("Build")
         let intermediates = build.appendingPathComponent("Intermediates.noindex")
         let disposable = caches + (isOwnedDirectory(intermediates, onVolumeOf: directory) ? [intermediates] : [])
         var artifacts = disposable.map { cache in
             XcodeArtifact(path: cache, name: "\(label) · \(cache.lastPathComponent)",
-                          note: "自定义 DerivedData 的缓存或编译中间文件，Xcode 可重新生成")
+                          note: "Xcode 可重新生成，清理后首次构建会变慢。请先退出 Xcode 并结束构建和测试",
+                          kind: .temporaryCache)
         }
         if cachesOnly { return artifacts }
         let products = build.appendingPathComponent("Products")
@@ -165,12 +169,10 @@ enum TemporaryWorkspace {
                DependencyFile.isRegular(entry.appendingPathComponent("workspace-state.json")) {
                 return [entry]
             }
-            if name.lowercased().hasSuffix("deriveddata"),
-               let data = DependencyFile.readSmallFile(entry.appendingPathComponent("info.plist"), limit: 32 * 1024),
-               let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
-               let project = info["WorkspacePath"] as? String, project.hasPrefix("/") {
+            if name.lowercased().hasSuffix("deriveddata"), hasXcodeWorkspace(entry) {
                 let caches = children(of: entry).filter {
-                    derivedDataCaches.contains($0.lastPathComponent) && isOwnedDirectory($0, onVolumeOf: entry)
+                    (derivedDataCaches.contains($0.lastPathComponent) || $0.lastPathComponent == "Build")
+                        && isOwnedDirectory($0, onVolumeOf: entry)
                 }
                 return caches
             }
@@ -183,30 +185,53 @@ enum TemporaryWorkspace {
         }
     }
 
-    static func validateArtifact(
-        _ path: URL,
-        within root: URL = systemRoot,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        processRunner: ProcessRunning = ProcessRunner.shared,
-        xcodeActivity: () -> XcodeActivity = { XcodeActivityInspector.runningActivity(runner: ProcessRunner.shared) }
-    ) throws {
+    // 仅用于 artifacts(in:) 已核验的子项。整个 Build 可能含签名成品，保留逐项确认。
+    static func workspaceArtifactKind(_ path: URL) -> CleanupKind {
+        derivedDataCaches.contains(path.lastPathComponent) ? .temporaryCache : .temporaryArtifact
+    }
+
+    // 收藏只记录路径和类型。刷新及清理都要重新匹配扫描规则，不能仅凭目录名授权。
+    static func isQuickCleanCache(_ path: URL, home: URL) -> Bool {
+        artifactMatch(path, within: systemRoot, home: home)?.kind == .temporaryCache
+    }
+
+    private static func artifactMatch(
+        _ path: URL, within root: URL, home: URL
+    ) -> (workspace: URL, kind: CleanupKind, requiresXcodeIdle: Bool)? {
         let standardized = path.standardizedFileURL
         let logs = home.appendingPathComponent("Library/Logs").standardizedFileURL
         let inLogs = PathWhitelist.contains(standardized, in: [logs])
         let root = inLogs ? logs : root.standardizedFileURL
         let relative = standardized.pathComponents.dropFirst(root.pathComponents.count)
         guard PathWhitelist.contains(standardized, in: [root]), let name = relative.first else {
-            throw DeletionValidationError.unsupportedTarget
+            return nil
         }
         let workspace = root.appendingPathComponent(name)
-        guard inLogs || !isAcceptanceWorkspace(workspace) else { throw DeletionValidationError.unsupportedTarget }
-        let originalArtifact = !inLogs && isDeveloperWorkspace(workspace)
-            && artifacts(in: workspace).contains { $0.standardizedFileURL.path == standardized.path }
-        let xcodeArtifact = !originalArtifact && (inLogs ? buildLogCaches(in: workspace) : standaloneXcodeArtifacts(at: workspace))
-            .contains { $0.path.standardizedFileURL.path == standardized.path }
-        guard originalArtifact || xcodeArtifact
+        guard inLogs || !isAcceptanceWorkspace(workspace) else { return nil }
+        if !inLogs, isDeveloperWorkspace(workspace),
+           artifacts(in: workspace).contains(where: { $0.standardizedFileURL.path == standardized.path }) {
+            let kind = workspaceArtifactKind(standardized)
+            return (workspace, kind, kind == .temporaryCache)
+        }
+        let candidates = inLogs ? buildLogCaches(in: workspace) : standaloneXcodeArtifacts(at: workspace)
+        guard let match = candidates.first(where: { $0.path.standardizedFileURL.path == standardized.path })
+        else { return nil }
+        return (workspace, match.kind, true)
+    }
+
+    static func validateArtifact(
+        _ path: URL,
+        within root: URL = systemRoot,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        cacheOnly: Bool = false,
+        processRunner: ProcessRunning = ProcessRunner.shared,
+        xcodeActivity: () -> XcodeActivity = { XcodeActivityInspector.runningActivity(runner: ProcessRunner.shared) }
+    ) throws {
+        let standardized = path.standardizedFileURL
+        guard let match = artifactMatch(standardized, within: root, home: home),
+              !cacheOnly || match.kind == .temporaryCache
         else { throw DeletionValidationError.unsupportedTarget }
-        if xcodeArtifact {
+        if match.requiresXcodeIdle {
             switch xcodeActivity() {
             case .idle: break
             case .unknown: throw TemporaryWorkspaceCleanupError.activityUnavailable
@@ -220,7 +245,7 @@ enum TemporaryWorkspace {
         guard let snapshot = OpenFileSnapshot.capture(using: processRunner) else {
             throw TemporaryWorkspaceCleanupError.activityUnavailable
         }
-        if snapshot.includes(workspace) { throw TemporaryWorkspaceCleanupError.inUse }
+        if snapshot.includes(match.workspace) { throw TemporaryWorkspaceCleanupError.inUse }
     }
 
     private static func children(of directory: URL) -> [URL] {

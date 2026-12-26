@@ -372,7 +372,7 @@ struct ContentView: View {
                 pendingQuickCleanItems = []
             }
         } message: {
-            Text("普通缓存、Rust 编译输出和更新安装包加入后，授权以后直接移入废纸篓；清理后同一路径重新生成仍可一键清理。模拟器设备仅收藏，每次删除都需确认且不可恢复；系统级缓存仅收藏供手动处理。清理安装包前请确认相关应用未在更新。")
+            Text("普通缓存、可重建的测试缓存、Rust 编译输出和更新安装包加入后，授权以后直接移入废纸篓；清理后同一路径重新生成仍可一键清理。已启用定时清理时也会处理这些项目。模拟器设备仅收藏，每次删除都需确认且不可恢复；系统级缓存仅收藏供手动处理。清理安装包前请确认相关应用未在更新。")
         }
         .task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -1379,7 +1379,7 @@ private struct QuickCleanHeaderCard: View {
                 .buttonStyle(.borderedProminent)
                 // 刷新只是核对磁盘占用；清理自己会重新核验，不必等刷新完。
                 .disabled(cleanableCount == 0 || isCleaning)
-                .help("仅清理长期授权的普通缓存和更新安装包，不处理模拟器设备或手动项目")
+                .help("仅清理长期授权的普通缓存、可重建的测试缓存和更新安装包，不处理模拟器设备或手动项目")
                 Button(action: onRefresh) {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -1596,7 +1596,7 @@ private struct QuickCleanEmptyView: View {
                 .foregroundStyle(.secondary)
             Text("还没有常用清理项目")
                 .font(.headline)
-            Text("在扫描结果中点 ⋯ 选择「加入常用清理」。普通缓存和更新安装包支持一键清理；模拟器设备需逐次确认删除；系统级缓存仅收藏供手动处理。")
+            Text("在扫描结果中点 ⋯ 选择「加入常用清理」。普通缓存、可重建的测试缓存和更新安装包支持一键清理；模拟器设备需逐次确认删除；系统级缓存仅收藏供手动处理。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -2113,7 +2113,7 @@ private struct MiniItemRow: View {
             } label: {
                 Label("复制路径", systemImage: "doc.on.doc")
             }
-            if item.kind == .temporaryArtifact || ((item.kind == .simulatorDevice || item.kind == .simulatorRuntime) && item.canChooseInXcode) {
+            if item.kind == .temporaryCache || item.kind == .temporaryArtifact || ((item.kind == .simulatorDevice || item.kind == .simulatorRuntime) && item.canChooseInXcode) {
                 Divider()
                 Button(role: .destructive) {
                     onCleanup([item])
@@ -2379,7 +2379,7 @@ private struct CacheItemRow: View {
         case .requestLogTrim: return "cylinder.split.1x2"
         case .timeMachineSnapshot: return "clock.arrow.circlepath"
         case .trashContents: return "trash"
-        case .temporaryArtifact: return "hammer"
+        case .temporaryCache, .temporaryArtifact: return "hammer"
         case .temporaryWorkspace: return "folder"
         case .trash:
             if item.category.contains("Xcode") || item.category == "XCTest" { return "hammer" }
@@ -2399,7 +2399,8 @@ private struct CacheItemRow: View {
         case .requestLogTrim: return "就地裁剪日志"
         case .timeMachineSnapshot: return "Time Machine 本地快照"
         case .trashContents: return "清空目录内容"
-        case .temporaryArtifact: return "可重建的临时产物"
+        case .temporaryCache: return "可重建的测试缓存"
+        case .temporaryArtifact: return "请从菜单逐项确认"
         case .temporaryWorkspace: return "开发临时工作区"
         case .trash: return item.expectedFileIdentity?.kind == .regular ? "缓存文件" : "缓存目录"
         }
@@ -2551,11 +2552,11 @@ struct HelpView: View {
                 .foregroundStyle(.secondary)
             Text("四种状态")
                 .font(.headline)
-            Text("已选择：本次准备清理。常用清理：收藏常用项目，普通缓存和更新安装包长期授权一键清理，模拟器设备逐项确认，系统缓存手动处理。白名单：永远忽略，不允许清理。白名单保护优先于一切清理授权。")
+            Text("已选择：本次准备清理。常用清理：收藏常用项目，普通缓存、可重建的测试缓存和更新安装包长期授权一键清理，模拟器设备逐项确认，系统缓存手动处理。白名单：永远忽略，不允许清理。白名单保护优先于一切清理授权。")
                 .foregroundStyle(.secondary)
             Text("清理方式")
                 .font(.headline)
-            Text("普通缓存和 XCTest 克隆设备移入 macOS 废纸篓；常用清理中的普通缓存和更新安装包不再二次确认。CoreSimulator 设备逐项确认后使用 simctl 删除，执行前重新核验设备及构建/测试状态，不可从废纸篓恢复；系统级缓存仅供查看和手动处理。Docker 资源使用官方 CLI 清理且不可恢复。红色项目不会自动删除，橙色项目默认不勾选。")
+            Text("普通缓存和 XCTest 克隆设备移入 macOS 废纸篓；常用清理中的普通缓存、可重建的测试缓存和更新安装包不再二次确认。CoreSimulator 设备逐项确认后使用 simctl 删除，执行前重新核验设备及构建/测试状态，不可从废纸篓恢复；系统级缓存仅供查看和手动处理。Docker 资源使用官方 CLI 清理且不可恢复。红色项目不会自动删除，橙色项目默认不勾选。")
                 .foregroundStyle(.secondary)
             Text("开源参考")
                 .font(.headline)
@@ -2802,7 +2803,7 @@ struct SettingsView: View {
                     .textSelection(.enabled)
             }
 
-            Text("自动执行需要 DevSweep 保持运行。清理只处理常用清理中已长期授权的普通缓存、Rust 编译输出和更新安装包；模拟器、手动项目和白名单路径永远不会被自动清理。开启「清空废纸篓」后，会在扫描前或清理完成后（按上方选择）永久删除废纸篓全部内容。错过的计划会在下次启动后补跑。")
+            Text("自动执行需要 DevSweep 保持运行。清理只处理常用清理中已长期授权的普通缓存、可重建的测试缓存、Rust 编译输出和更新安装包；模拟器、手动项目和白名单路径永远不会被自动清理。开启「清空废纸篓」后，会在扫描前或清理完成后（按上方选择）永久删除废纸篓全部内容。错过的计划会在下次启动后补跑。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

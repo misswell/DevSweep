@@ -189,7 +189,7 @@ struct QuickCleanPlan {
         for fixed in concrete where !dynamicPaths.contains(fixed.path) {
             if let rule = fixed.proposedRule(home: home) { rules[fixed.path] = rule }
         }
-        items = QuickCleanInspector.executableItems(for: QuickCleanRegistry.normalized(concrete)).filter { item in
+        items = QuickCleanInspector.executableItems(for: QuickCleanRegistry.normalized(concrete), home: home).filter { item in
             guard dynamicPaths.contains(item.path.path), let displayed else { return true }
             guard let expected = displayed[item.path.path] else { return false }
             return expected == item.expectedFileIdentity

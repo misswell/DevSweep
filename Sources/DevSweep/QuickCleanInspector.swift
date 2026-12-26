@@ -103,6 +103,9 @@ enum QuickCleanInspector {
     static func registrationKind(
         for item: CacheItem, home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> QuickCleanEntry.TargetKind? {
+        if item.kind == .temporaryCache, item.risk != .manual {
+            return TemporaryWorkspace.isQuickCleanCache(item.path, home: home) ? .temporaryCache : nil
+        }
         if item.kind == .simulatorDevice {
             return SimulatorCleanupExecutor.matches(path: item.path, udid: item.identifier, home: home)
                 ? .simulatorDevice : nil
@@ -133,7 +136,7 @@ enum QuickCleanInspector {
         }
     }
 
-    private static func validatedIdentity(for entry: QuickCleanEntry) -> FileIdentity? {
+    private static func validatedIdentity(for entry: QuickCleanEntry, home: URL) -> FileIdentity? {
         guard entry.isAutomatic, entry.smartRule == nil else { return nil }
         let url = URL(fileURLWithPath: entry.path)
         guard (try? DeletionValidator.validateQuickCleanRegistration(
@@ -141,6 +144,7 @@ enum QuickCleanInspector {
         )) != nil,
               let identity = FileIdentity.capture(url),
               identity.kind == (entry.allowsRegularFile ? .regular : .directory) else { return nil }
+        if entry.targetKind == .temporaryCache, !TemporaryWorkspace.isQuickCleanCache(url, home: home) { return nil }
         if entry.isCargoBuildFile, CacheScanner.cargoBuildFileProfile(for: url) == nil { return nil }
         if entry.isUpdateArchive,
            CacheScanner.softwareUpdateResidueName(for: url, isDirectory: false) == nil {
@@ -288,7 +292,7 @@ enum QuickCleanInspector {
                 )
                 continue
             }
-            guard let identity = validatedIdentity(for: entry) else {
+            guard let identity = validatedIdentity(for: entry, home: home) else {
                 slots[index] = invalidAutomaticSnapshot(for: entry, note: notes[entry.id])
                 continue
             }
@@ -380,11 +384,13 @@ enum QuickCleanInspector {
     ///
     /// 安全核验先逐项完成，容量再统一批量读取：测量失败不影响已通过核验的目标清理，
     /// 但会把下限状态带进报告。删除仍然走 CacheCleaner + DeletionValidator。
-    static func executableItems(for entries: [QuickCleanEntry]) -> [CacheItem] {
+    static func executableItems(
+        for entries: [QuickCleanEntry], home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [CacheItem] {
         var validated: [(entry: QuickCleanEntry, url: URL, identity: FileIdentity)] = []
         for entry in entries {
             let url = URL(fileURLWithPath: entry.path)
-            guard let identity = validatedIdentity(for: entry) else { continue }
+            guard let identity = validatedIdentity(for: entry, home: home) else { continue }
             validated.append((entry, url, identity))
         }
         guard !validated.isEmpty else { return [] }
@@ -407,8 +413,8 @@ enum QuickCleanInspector {
                 size: measurement?.allocatedBytes ?? 0,
                 sizeWarning: measurement?.warning,
                 details: item.url.devSweepDisplayPath,
-                risk: .safe,
-                kind: .trash,
+                risk: item.entry.targetKind == .temporaryCache ? .review : .safe,
+                kind: item.entry.targetKind == .temporaryCache ? .temporaryCache : .trash,
                 expectedFileIdentity: item.identity,
                 note: "常用清理"
             )

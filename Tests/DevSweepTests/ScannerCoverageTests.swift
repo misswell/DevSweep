@@ -1621,6 +1621,8 @@ final class ScannerCoverageTests: XCTestCase {
         let xcodeBuild = derived.appendingPathComponent("Build")
         try createAllocatedCache(at: xcodeBuild)
         try createAllocatedCache(at: derived.appendingPathComponent("Logs"))
+        let nestedModules = derived.appendingPathComponent("CompilationCache.noindex")
+        try createAllocatedCache(at: nestedModules)
         let info = try PropertyListSerialization.data(
             fromPropertyList: ["WorkspacePath": "/example/Example.xcodeproj"], format: .xml, options: 0
         )
@@ -1650,6 +1652,11 @@ final class ScannerCoverageTests: XCTestCase {
             $0.risk == .review && !$0.isSelected && !CleanupSelection.isBatchSelectable($0)
                 && QuickCleanInspector.registrationKind(for: $0) == nil
         })
+        let nestedCache = try XCTUnwrap(items.first { $0.path.path == nestedModules.path })
+        XCTAssertEqual(nestedCache.kind, .temporaryCache)
+        XCTAssertEqual(nestedCache.risk, .review)
+        XCTAssertFalse(nestedCache.isSelected)
+        XCTAssertTrue(CleanupSelection.isBatchSelectable(nestedCache))
         XCTAssertEqual(items.first(where: { $0.path.path == workspace.path })?.kind, .temporaryWorkspace)
 
         try Data().write(to: fixture.appendingPathComponent("source/notes.md"))
@@ -1667,7 +1674,9 @@ final class ScannerCoverageTests: XCTestCase {
         let dd = workspace.appendingPathComponent("DerivedData-lifetime")
         let modules = dd.appendingPathComponent("ModuleCache.noindex")
         let intermediate = dd.appendingPathComponent("Build/Intermediates.noindex")
-        for path in [modules, intermediate, dd.appendingPathComponent("Build/Products/Release"),
+        let sdk = dd.appendingPathComponent("SDKExplicitPrecompiledModules")
+        let index = dd.appendingPathComponent("Index.noindex")
+        for path in [modules, intermediate, sdk, index, dd.appendingPathComponent("Build/Products/Release"),
                      dd.appendingPathComponent("Build/Archives/App.xcarchive"), dd.appendingPathComponent("Logs/Test")] {
             try createAllocatedCache(at: path)
         }
@@ -1678,8 +1687,12 @@ final class ScannerCoverageTests: XCTestCase {
         let report = CacheScanner.scan(projectRoots: [], deepScan: true, home: home, includeSystemCaches: false,
                                        simulatorRuntimeLister: EmptySimulatorRuntimeListing(), progress: { _ in }, environment: [:])
         let items = report.items.filter { PathWhitelist.contains($0.path, in: [workspace]) }
-        XCTAssertEqual(Set(items.map(\.path.path)), [modules.path, intermediate.path])
-        XCTAssertTrue(items.allSatisfy { $0.kind == .temporaryArtifact && !$0.isSelected && $0.risk == .review })
+        XCTAssertEqual(Set(items.map(\.path.path)), [modules.path, intermediate.path, sdk.path, index.path])
+        XCTAssertTrue(items.allSatisfy {
+            $0.kind == .temporaryCache && !$0.isSelected && $0.risk == .review
+                && CleanupSelection.isBatchSelectable($0)
+                && QuickCleanInspector.registrationKind(for: $0, home: home) == .temporaryCache
+        })
         let idle = TemporaryTestProcess(path: "/System")
         XCTAssertNoThrow(try TemporaryWorkspace.validateArtifact(modules, home: home, processRunner: idle, xcodeActivity: { .idle }))
         XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(
@@ -1690,6 +1703,7 @@ final class ScannerCoverageTests: XCTestCase {
         XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(modules, home: home, processRunner: idle, xcodeActivity: { .idle }))
     }
 
+    @MainActor
     func testSystemTemporaryAliasRecognizesCacheAndBlocksEitherOpenPath() throws {
         let name = "DevSweep-DD-\(UUID().uuidString)"
         let workspace = TemporaryWorkspace.systemRoot.appendingPathComponent(name)
@@ -1705,18 +1719,81 @@ final class ScannerCoverageTests: XCTestCase {
         try fileManager.createSymbolicLink(at: link, withDestinationURL: modules)
         XCTAssertEqual(TemporaryWorkspace.standaloneXcodeArtifacts(at: workspace).map(\.path.standardizedFileURL.path), [modules.standardizedFileURL.path])
         let item = CacheItem(category: "测试产物", name: "Modules", path: modules.standardizedFileURL,
-                             size: 1_100_000, risk: .review, kind: .temporaryArtifact)
+                             size: 1_100_000, risk: .review, kind: .temporaryCache)
         let context = DeletionContext(whitelistedPaths: [], projectRoots: [], allowedPaths: [modules])
+        XCTAssertEqual(QuickCleanInspector.registrationKind(for: item), .temporaryCache)
+        let suite = "DevSweepTemporaryCacheTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DevSweepStore(defaults: defaults)
+        store.applyScanResult(ScanReport(
+            scannedRoots: [], items: [item], checkedPaths: 1, matchedPaths: 1, skippedPaths: 0,
+            permissionFailures: 0, incompleteMeasurements: 0, diagnostics: [], duration: 0
+        ))
+        XCTAssertTrue(store.selectedCleanupItems.isEmpty)
+        store.setVisibleSelected(store.items, selected: true)
+        XCTAssertEqual(store.selectedCleanupItems.map(\.id), [item.id])
+        XCTAssertEqual(store.addToQuickClean(store.selectedCleanupItems).added, 1)
+        let restarted = DevSweepStore(defaults: defaults)
+        let restored = try XCTUnwrap(restarted.quickCleanEntries.first)
+        XCTAssertEqual(restored.targetKind, .temporaryCache)
+        XCTAssertEqual(restored.exactPath, true)
+        let plan = QuickCleanPlan(entries: [restored], home: fileManager.homeDirectoryForCurrentUser, whitelist: [])
+        let planned = try XCTUnwrap(plan.items.first)
+        XCTAssertEqual(plan.items.count, 1)
+        XCTAssertEqual(planned.kind, .temporaryCache)
         XCTAssertNoThrow(try DeletionValidator.validate(item: item, context: context))
         XCTAssertNoThrow(try TemporaryWorkspace.validateArtifact(
             item.path, processRunner: TemporaryTestProcess(path: "/System"), xcodeActivity: { .idle }
         ))
+        let trash = TemporaryTestTrash()
+        func clean(_ runner: TemporaryTestProcess, activity: XcodeActivity = .idle,
+                   protected: [URL] = []) -> CleanupReport {
+            CacheCleaner.clean(
+                [planned], context: DeletionContext(whitelistedPaths: protected, projectRoots: [], allowedPaths: [modules]),
+                trashExecutor: trash, temporaryWorkspaceProcessRunner: runner,
+                temporaryXcodeActivity: { activity }
+            )
+        }
+        let idle = TemporaryTestProcess(path: "/System")
         for prefix in ["/tmp", "/private/tmp"] {
             let busy = TemporaryTestProcess(path: "\(prefix)/\(name)/Build/log")
             XCTAssertThrowsError(try TemporaryWorkspace.validateArtifact(
                 item.path, processRunner: busy, xcodeActivity: { .idle }
             )) { XCTAssertEqual($0 as? TemporaryWorkspaceCleanupError, .inUse) }
+            XCTAssertEqual(clean(busy).failures.count, 1)
         }
+        XCTAssertEqual(clean(idle, activity: .unknown).failures.count, 1)
+        XCTAssertEqual(clean(idle, activity: .xcodeRunning("Xcode")).failures.count, 1)
+        XCTAssertEqual(clean(idle, activity: .buildOrTestRunning("xcodebuild")).failures.count, 1)
+        XCTAssertEqual(clean(idle, protected: [modules.appendingPathComponent("cache.bin")]).failures.count, 1)
+        XCTAssertTrue(trash.paths.isEmpty)
+        XCTAssertEqual(clean(idle).removed.count, 1)
+        XCTAssertEqual(trash.paths.map(\.path), [item.path.path])
+
+        let release = workspace.appendingPathComponent("Build/Products/Release")
+        let result = workspace.appendingPathComponent("Report.xcresult")
+        try createAllocatedCache(at: release)
+        try createAllocatedCache(at: result.appendingPathComponent("Data"))
+        try PropertyListSerialization.data(
+            fromPropertyList: ["version": ["major": 3, "minor": 60]], format: .xml, options: 0
+        ).write(to: result.appendingPathComponent("Info.plist"))
+        for target in [release, result] {
+            let forged = QuickCleanEntry(path: target.path, displayName: "Forged", category: item.category,
+                                         dateAdded: Date(), targetKind: .temporaryCache, exactPath: true)
+            let forgedItem = CacheItem(category: item.category, name: "Forged", path: target,
+                                       size: 1_100_000, risk: .review, kind: .temporaryCache)
+            XCTAssertNil(QuickCleanInspector.registrationKind(for: forgedItem))
+            XCTAssertTrue(QuickCleanPlan(entries: [forged], home: fileManager.homeDirectoryForCurrentUser,
+                                         whitelist: []).items.isEmpty)
+        }
+
+        let marker = workspace.appendingPathComponent("info.plist")
+        try fileManager.removeItem(at: marker)
+        XCTAssertNil(QuickCleanInspector.registrationKind(for: item))
+        XCTAssertTrue(QuickCleanPlan(entries: [restored], home: fileManager.homeDirectoryForCurrentUser, whitelist: []).items.isEmpty)
+        XCTAssertEqual(clean(idle).failures.count, 1)
+        XCTAssertEqual(trash.paths.count, 1)
     }
 
     func testAcceptanceWorkspaceIsOnlyReportedReadOnly() throws {
@@ -1762,8 +1839,14 @@ final class ScannerCoverageTests: XCTestCase {
         var collector = ScanCollector()
         let items = CacheScanner.temporaryWorkspaceItems(at: root, collector: &collector, progress: { _ in })
         XCTAssertEqual(Set(items.map { $0.path.path }), Set([modules.path, release.path, result.path, interrupted.path]))
-        XCTAssertTrue(items.allSatisfy {
+        let cache = try XCTUnwrap(items.first { $0.path.path == modules.path })
+        XCTAssertEqual(cache.kind, .temporaryCache)
+        XCTAssertEqual(cache.risk, .review)
+        XCTAssertFalse(cache.isSelected)
+        XCTAssertTrue(CleanupSelection.isBatchSelectable(cache))
+        XCTAssertTrue(items.filter { $0.path.path != modules.path }.allSatisfy {
             $0.kind == .temporaryArtifact && $0.risk == .review && !CleanupSelection.isBatchSelectable($0)
+                && QuickCleanInspector.registrationKind(for: $0) == nil
         })
         XCTAssertTrue(items.first { $0.path.path == release.path }?.note.contains("Release") == true)
         XCTAssertTrue(items.first { $0.path.path == interrupted.path }?.name.hasPrefix("未完成") == true)

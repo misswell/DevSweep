@@ -17,13 +17,15 @@ enum CleanupKind: String, Hashable {
     case dockerPrune
     case toolCommand
     case requestLogTrim
+    /// 仅限已核实的可重建 Xcode 缓存，允许批量及常用清理。
+    case temporaryCache
     case temporaryArtifact
     case temporaryWorkspace
 
     /// 该类型的条目体积不可测量（或与「能不能删」无关），不参与 1 MB 门槛过滤。
     var isSizeAgnostic: Bool {
         switch self {
-        case .timeMachineSnapshot, .temporaryArtifact, .simulatorRuntime:
+        case .timeMachineSnapshot, .temporaryCache, .temporaryArtifact, .simulatorRuntime:
             return true
         case .trash, .trashContents, .simulatorDevice,
              .dockerPrune, .toolCommand, .requestLogTrim, .temporaryWorkspace:
@@ -33,7 +35,7 @@ enum CleanupKind: String, Hashable {
 
     var isNonRecoverable: Bool {
         switch self {
-        case .trash, .temporaryArtifact, .temporaryWorkspace:
+        case .trash, .temporaryCache, .temporaryArtifact, .temporaryWorkspace:
             return false
         case .simulatorDevice, .simulatorRuntime, .dockerPrune, .toolCommand,
              .requestLogTrim, .timeMachineSnapshot:
@@ -283,7 +285,7 @@ struct CleanupSelection {
     static func isBatchSelectable(_ item: CacheItem) -> Bool {
         guard item.risk != .manual else { return false }
         switch item.kind {
-        case .trash:
+        case .trash, .temporaryCache:
             return true
         case .simulatorDevice, .simulatorRuntime, .trashContents:
             return false
@@ -491,6 +493,7 @@ struct QuickCleanEntry: Codable, Hashable, Identifiable {
         case directory
         case updateArchive
         case cargoBuildFile
+        case temporaryCache
         case simulatorDevice
         case manual
     }
