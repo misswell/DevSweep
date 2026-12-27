@@ -8,6 +8,7 @@ struct DiscoveryClassifier {
     let fileManager: FileManager
     private let cacheByPath: [String: KnownCacheLocation]
     private let managedRoots: [String]
+    private let systemDataRoots: [String]
     private let homeCacheRoots: [String]
 
     init(
@@ -24,6 +25,10 @@ struct DiscoveryClassifier {
             uniquingKeysWith: { first, _ in first }
         )
         self.managedRoots = [home.path + "/Library/Developer/CoreSimulator", home.path + "/Library/Developer/XCTestDevices"]
+        self.systemDataRoots = [
+            SystemDataLocation.recordings.url(home: home).path,
+            SystemDataLocation.pasteboardArchives.url(home: home).deletingLastPathComponent().path
+        ]
         self.homeCacheRoots = [homePath + "/Library/Caches", homePath + "/.cache"]
     }
 
@@ -41,7 +46,7 @@ struct DiscoveryClassifier {
         evidence: [String],
         cleanupCandidate: DiscoveryCleanupCandidate?
     ) {
-        if let evidence = systemManagedEvidence(for: url) {
+        if let evidence = systemManagedEvidence(for: url.standardizedFileURL.path) {
             return (.systemManaged, .verified, [evidence], nil)
         }
         if let location = exactKnownCache(for: url) {
@@ -94,7 +99,7 @@ struct DiscoveryClassifier {
     /// 只按路径与扩展名判断，不访问文件系统、不做 URL 解析。
     /// 布局需要给上万个图块着色，这里必须是纯字符串运算。
     func classifyShallow(path: String, name: String, isDirectory: Bool) -> DiscoveryClassification {
-        if isSystemManagedPath(path) { return .systemManaged }
+        if systemManagedEvidence(for: path) != nil { return .systemManaged }
         if cacheByPath[path] != nil { return .knownCache }
         if isDirectory {
             if path.contains("/.ollama/models")
@@ -127,20 +132,15 @@ struct DiscoveryClassifier {
         "__pycache__", ".next", ".nuxt", ".gradle", ".tox", "vendor", "Pods"
     ]
 
-    private func isSystemManagedPath(_ path: String) -> Bool {
-        if Self.systemManagedPrefixes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
-            return true
-        }
-        return managedRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
-    }
-
-    private func systemManagedEvidence(for url: URL) -> String? {
-        let path = url.standardizedFileURL.path
+    private func systemManagedEvidence(for path: String) -> String? {
         if Self.systemManagedPrefixes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
             return "系统或全局安装位置，需要系统管理工具处理"
         }
         if managedRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
             return "由 Xcode / CoreSimulator 管理的设备目录，只能通过官方工具操作"
+        }
+        if systemDataRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+            return "由 macOS 管理的录屏或通用剪贴板目录，仅供查看"
         }
         return nil
     }

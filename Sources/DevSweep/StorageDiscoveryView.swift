@@ -492,6 +492,7 @@ struct StorageDiscoveryView: View {
     let projectRoots: [URL]
     @ObservedObject var appStore: DevSweepStore
     @State private var selectedNodeID: String?
+    @State private var showingSystemData = false
 
     /// 搜索条件存在 store 里，图表快照才能在条件变化时同步重建。
     private var searchText: String {
@@ -620,6 +621,9 @@ struct StorageDiscoveryView: View {
 
             ignoredCard
             readOnlyCard
+        }
+        .sheet(isPresented: $showingSystemData) {
+            SystemDataView()
         }
         .alert("扫描失败", isPresented: Binding(
             get: { store.lastError != nil },
@@ -815,6 +819,14 @@ struct StorageDiscoveryView: View {
                 Label("扫描范围", systemImage: "folder")
                     .font(.headline)
                 Spacer()
+                Button {
+                    showingSystemData = true
+                } label: {
+                    Label("系统数据", systemImage: "internaldrive")
+                }
+                .buttonStyle(.bordered)
+                .help("只读检查录屏、通用剪贴板归档和聚焦索引的占用")
+
                 Button {
                     addDirectories()
                 } label: {

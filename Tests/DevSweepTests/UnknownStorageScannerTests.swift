@@ -287,6 +287,30 @@ final class UnknownStorageScannerTests: XCTestCase {
         XCTAssertNil(manualReport.nodes.first { $0.name == "custom-cache" }?.cleanupCandidate)
     }
 
+    func testSystemDataStaysReadOnlyEvenWhenAChildMatchesACacheRule() {
+        let home = URL(fileURLWithPath: "/Users/DiscoveryTest", isDirectory: true)
+        let recordings = SystemDataLocation.recordings.url(home: home)
+        let archives = SystemDataLocation.pasteboardArchives.url(home: home)
+        let protected = [recordings, archives.deletingLastPathComponent(), archives,
+                         SystemDataLocation.spotlight.url(home: home)]
+        let children = protected.map { $0.appendingPathComponent("node_modules", isDirectory: true) }
+        let neighbor = URL(fileURLWithPath: recordings.path + "-backup", isDirectory: true)
+        let locations = (children + [neighbor]).map {
+            KnownCacheLocation(url: $0, category: "测试", name: "缓存", risk: .safe, note: "")
+        }
+        let classifier = DiscoveryClassifier(knownCacheLocations: locations, home: home)
+
+        for url in protected + children {
+            let result = classifier.classify(url: url, isDirectory: true)
+            XCTAssertEqual(result.classification, .systemManaged, url.path)
+            XCTAssertNil(result.cleanupCandidate, url.path)
+            XCTAssertEqual(classifier.classifyShallow(
+                path: url.path, name: url.lastPathComponent, isDirectory: true
+            ), .systemManaged, url.path)
+        }
+        XCTAssertNotNil(classifier.classify(url: neighbor, isDirectory: true).cleanupCandidate)
+    }
+
     func testFileMetadataDrivesTypesAndLogicalSize() throws {
         let root = try makeTemporaryDirectory()
         defer { try? fileManager.removeItem(at: root) }

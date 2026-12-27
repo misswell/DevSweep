@@ -2,10 +2,11 @@
 
 DevSweep 是一个原生 SwiftUI macOS 开发者缓存清理工具，面向 Xcode、Rust/Tauri、Node、SwiftPM、Cargo、Gradle、Maven、Python、Go、Flutter、VS Code、Cursor 以及 OpenAI Codex、OpenCode、Claude Code、Goose 等 AI agent 开发环境。
 
-当前版本为 0.1.91
+当前版本为 0.1.92-beta.1
 
 ## 当前功能
 
+- 在「磁盘发现 → 系统数据」点「检查占用」，可只读查看录屏暂存目录、通用剪贴板的 `archives` 和聚焦索引，并在 Finder 中定位可访问的目录。请先另存需要的录屏，不要整目录删除剪贴板数据。DevSweep 不会提权、重建索引或把这些结果加入清理。三处占用仅供排查，[系统数据总量](https://support.apple.com/zh-cn/guide/mac-help/mchl3d437fbc/mac)请在「系统设置 → 通用 → 储存空间」查看。
 - 开启「深度扫描项目目录」后，「测试产物」会在已识别的私有验收工作区内单列 Go 编译缓存、有构建记录的 Go 测试程序、重复下载的 DMG 和重复的打包或验收 App。这些条目默认不勾选，支持按原路径加入常用清理。目录剩余大小扣除已单列项目，工作区本身、源码、Git 工作树、验收日志与发布原件保留。
 - 清理前会复核缓存结构、程序标识或副本内容。DMG 必须同时匹配原件和 SHA-256 记录，App 会逐个比对文件和权限。占用不明、文件正在使用或镜像已挂载时自动跳过。为保护编译中的数据，检测到 Go 命令或该工作区仍在使用时会跳过 Go 缓存。清理后文件移到废纸篓，首次重新编译可能变慢。
 
