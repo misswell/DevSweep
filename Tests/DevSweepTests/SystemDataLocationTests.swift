@@ -5,31 +5,54 @@ import XCTest
 
 final class SystemDataLocationTests: XCTestCase {
     private let fileManager = FileManager.default
+    private let additionalHomeLocations: [SystemDataLocation] = [
+        .deviceBackups, .iPhoneUpdates, .iPadUpdates, .aerialVideos
+    ]
 
-    func testURLsAreExactDirectoryPaths() {
+    func testGroupsExposeExactDirectoryPathsAndCoverAllCases() {
         let missingHome = fileManager.temporaryDirectory
             .appendingPathComponent("DevSweepSystemData-Missing-\(UUID().uuidString)", isDirectory: true)
         XCTAssertFalse(fileManager.fileExists(atPath: missingHome.path))
 
-        let recordings = SystemDataLocation.recordings.url(home: missingHome)
-        XCTAssertEqual(
-            recordings.path,
-            missingHome.path + "/Library/Group Containers/group.com.apple.screencapture/ScreenRecordings"
-        )
-        XCTAssertTrue(recordings.hasDirectoryPath)
+        // 只验证纯路径，不触碰真实用户或系统目录。
+        let expected: [(SystemDataGroup, [(SystemDataLocation, String)])] = [
+            (.common, [
+                (.recordings, "~/Library/Group Containers/group.com.apple.screencapture/ScreenRecordings"),
+                (.pasteboardArchives, "~/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/archives"),
+                (.spotlight, "/System/Volumes/Data/.Spotlight-V100")
+            ]),
+            (.devices, [
+                (.deviceBackups, "~/Library/Application Support/MobileSync/Backup"),
+                (.iPhoneUpdates, "~/Library/iTunes/iPhone Software Updates"),
+                (.iPadUpdates, "~/Library/iTunes/iPad Software Updates")
+            ]),
+            (.runtime, [
+                (.systemReports, "/Library/Logs/DiagnosticReports"),
+                (.unifiedLogs, "/private/var/db/diagnostics"),
+                (.virtualMemory, "/private/var/vm")
+            ]),
+            (.downloads, [
+                (.aerialVideos, "~/Library/Application Support/com.apple.wallpaper/aerials/videos"),
+                (.sharedAerialVideos, "/Library/Application Support/com.apple.idleassetsd/Customer/4KSDR240FPS"),
+                (.systemUpdates, "/Library/Updates")
+            ])
+        ]
 
-        let pasteboard = SystemDataLocation.pasteboardArchives.url(home: missingHome)
-        XCTAssertEqual(
-            pasteboard.path,
-            missingHome.path + "/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/archives"
-        )
-        XCTAssertTrue(pasteboard.hasDirectoryPath)
-
-        // 只验证纯路径，不触碰真实 Spotlight 目录。
-        let spotlight = SystemDataLocation.spotlight.url(home: missingHome)
-        XCTAssertEqual(spotlight.path, "/System/Volumes/Data/.Spotlight-V100")
-        XCTAssertTrue(spotlight.hasDirectoryPath)
-        XCTAssertEqual(SystemDataLocation.allCases, [.recordings, .pasteboardArchives, .spotlight])
+        XCTAssertEqual(SystemDataGroup.allCases, expected.map { $0.0 })
+        var seen = Set<SystemDataLocation>()
+        for (group, entries) in expected {
+            XCTAssertEqual(group.locations, entries.map { $0.0 })
+            for (location, expectedPath) in entries {
+                XCTAssertTrue(seen.insert(location).inserted, "\(location) 重复")
+                let resolved = expectedPath.hasPrefix("~/")
+                    ? missingHome.path + String(expectedPath.dropFirst())
+                    : expectedPath
+                let url = location.url(home: missingHome)
+                XCTAssertEqual(url.path, resolved)
+                XCTAssertTrue(url.hasDirectoryPath)
+            }
+        }
+        XCTAssertEqual(seen, Set(SystemDataLocation.allCases))
     }
 
     func testInspectMeasuresExistingDirectory() throws {
@@ -44,6 +67,22 @@ final class SystemDataLocationTests: XCTestCase {
         XCTAssertNil(measurement.failureReason)
         XCTAssertGreaterThan(measurement.allocatedBytes, 3_000_000)
         XCTAssertTrue(SystemDataLocation.recordings.canReveal(home: home))
+    }
+
+    func testInspectMeasuresNewHomeDirectoriesInTemporaryHome() throws {
+        let home = try makeHome()
+        defer { try? fileManager.removeItem(at: home) }
+        for location in additionalHomeLocations {
+            let target = try createTarget(location, in: home)
+            try Data(repeating: 0xA5, count: 120_000)
+                .write(to: target.appendingPathComponent("fixture.bin"))
+
+            let measurement = location.inspect(home: home)
+            XCTAssertEqual(measurement.state, .complete, "\(location)")
+            XCTAssertNil(measurement.failureReason, "\(location)")
+            XCTAssertGreaterThan(measurement.allocatedBytes, 100_000, "\(location)")
+            XCTAssertTrue(location.canReveal(home: home), "\(location)")
+        }
     }
 
     func testInspectKeepsGenuinelyEmptyDirectoryComplete() throws {
@@ -68,6 +107,18 @@ final class SystemDataLocationTests: XCTestCase {
         XCTAssertFalse(SystemDataLocation.recordings.canReveal(home: home))
     }
 
+    func testInspectReportsMissingNewHomeDirectories() throws {
+        let home = try makeHome()
+        defer { try? fileManager.removeItem(at: home) }
+        for location in additionalHomeLocations {
+            let measurement = location.inspect(home: home)
+            XCTAssertEqual(measurement.state, .failed, "\(location)")
+            XCTAssertEqual(measurement.allocatedBytes, 0, "\(location)")
+            XCTAssertEqual(measurement.failureReason, "目录不存在", "\(location)")
+            XCTAssertFalse(location.canReveal(home: home), "\(location)")
+        }
+    }
+
     func testInspectAndCanRevealRejectIntermediateSymlinkWithoutFollowing() throws {
         let home = try makeHome()
         let outside = try makeHome()
@@ -88,6 +139,33 @@ final class SystemDataLocationTests: XCTestCase {
         XCTAssertEqual(measurement.allocatedBytes, 0)
         XCTAssertEqual(measurement.failureReason, "路径包含符号链接")
         XCTAssertFalse(SystemDataLocation.recordings.canReveal(home: home))
+    }
+
+    func testInspectAndCanRevealRejectNewLocationSymlinksWithoutFollowing() throws {
+        let home = try makeHome()
+        let outside = try makeHome()
+        defer {
+            try? fileManager.removeItem(at: home)
+            try? fileManager.removeItem(at: outside)
+        }
+        let outsideTarget = try createTarget(.deviceBackups, in: outside)
+        try Data(repeating: 0xA5, count: 120_000)
+            .write(to: outsideTarget.appendingPathComponent("should-not-be-measured.bin"))
+
+        for location in additionalHomeLocations {
+            let target = location.url(home: home)
+            try fileManager.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try fileManager.createSymbolicLink(atPath: target.path, withDestinationPath: outsideTarget.path)
+
+            let measurement = location.inspect(home: home)
+            XCTAssertEqual(measurement.state, .failed, "\(location)")
+            XCTAssertEqual(measurement.allocatedBytes, 0, "\(location)")
+            XCTAssertEqual(measurement.failureReason, "路径包含符号链接", "\(location)")
+            XCTAssertFalse(location.canReveal(home: home), "\(location)")
+        }
     }
 
     func testInspectReportsPermissionDeniedOnTargetDirectory() throws {

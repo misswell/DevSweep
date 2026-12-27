@@ -289,13 +289,17 @@ final class UnknownStorageScannerTests: XCTestCase {
 
     func testSystemDataStaysReadOnlyEvenWhenAChildMatchesACacheRule() {
         let home = URL(fileURLWithPath: "/Users/DiscoveryTest", isDirectory: true)
-        let recordings = SystemDataLocation.recordings.url(home: home)
-        let archives = SystemDataLocation.pasteboardArchives.url(home: home)
-        let protected = [recordings, archives.deletingLastPathComponent(), archives,
-                         SystemDataLocation.spotlight.url(home: home)]
+        let systemDataPaths = SystemDataLocation.allCases.map { $0.url(home: home) }
+        let sharedPasteboard = SystemDataLocation.pasteboardArchives.url(home: home)
+            .deletingLastPathComponent()
+        let aliases = ["/var/db/diagnostics", "/var/vm"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let protected = systemDataPaths + [sharedPasteboard] + aliases
         let children = protected.map { $0.appendingPathComponent("node_modules", isDirectory: true) }
-        let neighbor = URL(fileURLWithPath: recordings.path + "-backup", isDirectory: true)
-        let locations = (children + [neighbor]).map {
+        let neighbor = URL(
+            fileURLWithPath: SystemDataLocation.recordings.url(home: home).path + "-backup",
+            isDirectory: true
+        )
+        let locations = (protected + children + [neighbor]).map {
             KnownCacheLocation(url: $0, category: "测试", name: "缓存", risk: .safe, note: "")
         }
         let classifier = DiscoveryClassifier(knownCacheLocations: locations, home: home)

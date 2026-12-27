@@ -825,7 +825,7 @@ struct StorageDiscoveryView: View {
                     Label("系统数据", systemImage: "internaldrive")
                 }
                 .buttonStyle(.bordered)
-                .help("只读检查录屏、通用剪贴板归档和聚焦索引的占用")
+                .help("分组查看录屏、备份、系统日志、动态壁纸等位置的占用")
 
                 Button {
                     addDirectories()

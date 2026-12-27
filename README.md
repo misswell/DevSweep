@@ -2,11 +2,15 @@
 
 DevSweep 是一个原生 SwiftUI macOS 开发者缓存清理工具，面向 Xcode、Rust/Tauri、Node、SwiftPM、Cargo、Gradle、Maven、Python、Go、Flutter、VS Code、Cursor 以及 OpenAI Codex、OpenCode、Claude Code、Goose 等 AI agent 开发环境。
 
-当前版本为 0.1.92-beta.1
+当前版本为 0.1.93-beta.1
 
 ## 当前功能
 
-- 在「磁盘发现 → 系统数据」点「检查占用」，可只读查看录屏暂存目录、通用剪贴板的 `archives` 和聚焦索引，并在 Finder 中定位可访问的目录。请先另存需要的录屏，不要整目录删除剪贴板数据。DevSweep 不会提权、重建索引或把这些结果加入清理。三处占用仅供排查，[系统数据总量](https://support.apple.com/zh-cn/guide/mac-help/mchl3d437fbc/mac)请在「系统设置 → 通用 → 储存空间」查看。
+- 在「磁盘发现 → 系统数据」选好分组，点「检查本组」即可只读查看占用，在 Finder 中定位可访问的目录。切换分组会保留本次结果，不会自动扫描。DevSweep 不会提权、重建索引或把这些结果加入清理。[系统数据总量](https://support.apple.com/zh-cn/guide/mac-help/mchl3d437fbc/mac)请在「系统设置 → 通用 → 储存空间」查看。
+  - 「常用位置」包括录屏暂存、通用剪贴板归档和聚焦索引。请先另存需要的录屏，不要整目录删除剪贴板数据。
+  - 「备份与固件」分别统计 [iPhone 和 iPad 本地备份](https://support.apple.com/zh-cn/108809)、iPhone 和 iPad 的固件下载目录。备份请通过 Finder 的「管理备份」处理。
+  - 「系统运行」包括系统诊断报告、统一日志和虚拟内存文件。部分目录需要额外权限，无法读取时会显示原因。
+  - 「壁纸与更新」包括个人和共享航拍壁纸、macOS 更新下载。不同系统版本的壁纸存放位置可能不同。
 - 开启「深度扫描项目目录」后，「测试产物」会在已识别的私有验收工作区内单列 Go 编译缓存、有构建记录的 Go 测试程序、重复下载的 DMG 和重复的打包或验收 App。这些条目默认不勾选，支持按原路径加入常用清理。目录剩余大小扣除已单列项目，工作区本身、源码、Git 工作树、验收日志与发布原件保留。
 - 清理前会复核缓存结构、程序标识或副本内容。DMG 必须同时匹配原件和 SHA-256 记录，App 会逐个比对文件和权限。占用不明、文件正在使用或镜像已挂载时自动跳过。为保护编译中的数据，检测到 Go 命令或该工作区仍在使用时会跳过 Go 缓存。清理后文件移到废纸篓，首次重新编译可能变慢。
 
@@ -136,6 +140,7 @@ GitHub Actions 的 tag 发布还需要配置仓库 Secrets：`APPLE_CERTIFICATE_
 - [riponcm/Jharu](https://github.com/riponcm/Jharu)：Docker、AI/ML 模型、Playwright/Puppeteer、Conda 等开发者数据覆盖，以及按安全等级解释清理后果。
 - [georgekhananaev/spark-clean](https://github.com/georgekhananaev/spark-clean)：Docker/Ollama 使用官方 CLI、命令型清理不可恢复的安全提示和 review-first 流程。
 - [tw93/Mole](https://github.com/tw93/Mole)：多语言工具链、系统级 Xcode 缓存和带项目标志保护的生成物覆盖思路。
+- 系统数据的只读检查范围参考了 [Mole 的设备固件目录](https://github.com/tw93/Mole/blob/2ef41e552133b6d9fdd543529f65f90f5f002e9d/lib/clean/user.sh)、[macos-sysdata 的系统目录](https://github.com/Jarvis322/macos-sysdata/blob/f572721757dbe8c9906607f4ca127925fa1f3a7f/Sources/SysDataMenu/Probes/SystemProbes.swift)和 [LiveDesk 记录的航拍视频路径](https://github.com/yoshidan/LiveDesk#readme)。
 - [momenbasel/PureMac](https://github.com/momenbasel/PureMac)：IDE、语言工具链和可重建缓存分类思路。
 - [openai/codex](https://github.com/openai/codex/blob/82099786163f3c05facf09078136679e18b64279/codex-rs/state/src/sqlite.rs)：区分 `logs_2.sqlite` 日志数据库与目标、记忆、队列、状态和线程历史数据库。
 - [anomalyco/opencode](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/global.ts)：确认 XDG cache/data/log 路径，数据、配置、状态和仓库目录保持不清理。

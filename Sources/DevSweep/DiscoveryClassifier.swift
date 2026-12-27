@@ -25,10 +25,7 @@ struct DiscoveryClassifier {
             uniquingKeysWith: { first, _ in first }
         )
         self.managedRoots = [home.path + "/Library/Developer/CoreSimulator", home.path + "/Library/Developer/XCTestDevices"]
-        self.systemDataRoots = [
-            SystemDataLocation.recordings.url(home: home).path,
-            SystemDataLocation.pasteboardArchives.url(home: home).deletingLastPathComponent().path
-        ]
+        self.systemDataRoots = SystemDataLocation.additionalManagedPaths(home: home)
         self.homeCacheRoots = [homePath + "/Library/Caches", homePath + "/.cache"]
     }
 
@@ -140,7 +137,7 @@ struct DiscoveryClassifier {
             return "由 Xcode / CoreSimulator 管理的设备目录，只能通过官方工具操作"
         }
         if systemDataRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
-            return "由 macOS 管理的录屏或通用剪贴板目录，仅供查看"
+            return "系统数据排查目录及其内容仅供查看"
         }
         return nil
     }
